@@ -1,0 +1,60 @@
+
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: router-server-deployment
+
+spec:
+  replicas: 2
+
+  selector:
+    matchLabels:
+      app: router-server
+
+  template:
+    metadata:
+      labels:
+        app: router-server
+
+    spec:
+      containers:
+        - name: router-server
+          image: router-server:latest
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - containerPort: 8080
+
+          env:
+            - name: PORT
+              value: "8080"
+
+            - name: PREVIEW_BASE_DOMAIN
+              value: "preview.example.com"
+
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+
+            - name: PROJECT_SERVICE_PORT
+              value: "80"
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
