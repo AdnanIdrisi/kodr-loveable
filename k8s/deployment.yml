@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name:  main-server-deployment
+  labels:
+    name:  main-server-deployment
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: main-server
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app:  main-server
+    spec:
+      containers:
+      - image:  main-server:latest
+        imagePullPolicy: IfNotPresent
+        name:  main-server
+        resources:
+          requests:
+            cpu: "200m"
+            memory: "200M"
+          limits:
+            cpu: "500m"
+            memory: "500M"
+        livenessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: 3000
+          initialDelaySeconds: 5
+          timeoutSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: 3000
+          initialDelaySeconds: 5
+          timeoutSeconds: 10
+        envFrom:  
+          - secretRef:
+              name: main-server-secret
+        ports:
+        - containerPort:  3000
+          name:  main-server
+      restartPolicy: Always

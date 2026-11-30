@@ -14,6 +14,8 @@ app.use(cookieParser());
 app.use(morgan(env.nodeEnv === 'production' ? 'combined' : 'dev', {
   skip: () => env.nodeEnv === 'test',
 }));
+
+app.set('trust proxy', 1);
 app.use('/api/v1', routes);
 app.use(notFound);
 app.use(errorHandler);

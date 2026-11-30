@@ -1,0 +1,23 @@
+apiVersion: skaffold/v4beta13
+kind: Config
+metadata:
+  name: kodr-loveable
+build:
+  local:
+    push: false
+    useDockerCLI: true
+  tagPolicy:
+    inputDigest: {}
+  artifacts:
+  - image: main-server
+    context: ./backend
+    docker:
+      dockerfile: Dockerfile
+manifests:
+   rawYaml:
+    - k8s/deployment.yml
+    - k8s/service.yml
+    - k8s/secret.yml
+    - k8s/ingress.yml
+deploy:
+  kubeContext: docker-desktop

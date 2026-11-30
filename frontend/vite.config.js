@@ -3,14 +3,14 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [ react(), tailwindcss() ],
   server: {
     port: 5173,
     strictPort: true,
-    proxy: { '/api': { target: 'http://127.0.0.1:3000', changeOrigin: true } },
+    proxy: { '/api': { target: 'http://localhost', changeOrigin: true } },
   },
   preview: {
-    proxy: { '/api': { target: 'http://127.0.0.1:3000', changeOrigin: true } },
+    proxy: { '/api': { target: 'http://localhost', changeOrigin: true } },
   },
-  test: { environment: 'jsdom', setupFiles: ['./src/test/setup.js'], clearMocks: true },
+  test: { environment: 'jsdom', setupFiles: [ './src/test/setup.js' ], clearMocks: true },
 });
