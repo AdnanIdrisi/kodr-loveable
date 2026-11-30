@@ -1,6 +1,6 @@
 import {
   createUser, findUserByEmail, findUserByIdWithRefreshToken,
-  updateRefreshToken, clearRefreshToken,
+  updateRefreshToken, clearRefreshToken, findUserById
 } from '../DAO/user.dao.js';
 import { env } from '../config/env.js';
 import { issueTokens, verifyToken } from '../utils/jwt.js';
@@ -80,7 +80,7 @@ export const logout = asyncHandler(async (req, res) => {
       payload = verifyToken(token, 'refresh');
     } catch (error) {
       if (!(error instanceof AppError) &&
-          !['JsonWebTokenError', 'TokenExpiredError', 'NotBeforeError'].includes(error.name)) throw error;
+        ![ 'JsonWebTokenError', 'TokenExpiredError', 'NotBeforeError' ].includes(error.name)) throw error;
       res.clearCookie('refreshToken', cookieOptions);
       throw error;
     }
@@ -95,5 +95,5 @@ export const logout = asyncHandler(async (req, res) => {
  * @type {import('express').RequestHandler}
  */
 export const me = asyncHandler(async (req, res) => {
-  sendSuccess(res, 200, 'Profile loaded', { user: toPublicUser(req.user) });
+  sendSuccess(res, 200, 'Profile loaded', { user: toPublicUser(await findUserById(req.user.id)) });
 });

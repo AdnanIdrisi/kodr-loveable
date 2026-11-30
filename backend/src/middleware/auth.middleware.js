@@ -11,8 +11,8 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 export const authenticate = asyncHandler(async (req, res, next) => {
   const match = /^Bearer ([^\s]+)$/i.exec(req.get('authorization') || '');
   if (!match) throw new AppError(401, 'Authentication required');
-  const payload = verifyToken(match[1], 'access');
-  const user = await findUserById(payload.id);
+  const payload = verifyToken(match[ 1 ], 'access');
+  const user = payload;
   if (!user) throw new AppError(401, 'Invalid session');
   req.user = user;
   next();
