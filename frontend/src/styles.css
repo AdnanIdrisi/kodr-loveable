@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #faf9f6;
+  --color-ink: #262621;
+  --color-muted: #706e65;
+  --color-brand: #b74e2e;
+  --color-line: #e8e3d9;
+  --color-cream: #f3efe6;
+  --color-sage: #81b29a;
+  --font-sans: "DM Sans", sans-serif;
+  --font-editorial: "Newsreader", Georgia, serif;
+}
+
+@layer base {
+  body { @apply m-0 bg-canvas font-sans text-ink antialiased; }
+  button, a, input { -webkit-tap-highlight-color: transparent; }
+  button:not(:disabled), a { cursor: pointer; }
+  button:disabled { cursor: wait; opacity: 0.65; }
+  :focus-visible { outline: 2px solid var(--color-brand); outline-offset: 4px; }
+  ::selection { background: #f1d5c8; color: #262621; }
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex min-h-12 items-center justify-center gap-2 rounded-md bg-brand px-5 py-3 text-sm font-medium text-white transition-colors hover:bg-[#983f24] disabled:hover:bg-brand;
+  }
+  .btn-secondary {
+    @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-line bg-white px-4 py-2.5 text-sm font-medium transition-colors hover:bg-cream;
+  }
+  .input {
+    @apply min-h-12 w-full rounded-md border border-line bg-white px-3.5 py-3 text-sm text-ink transition-colors placeholder:text-muted focus:border-brand focus:outline-none;
+  }
+  .input[aria-invalid="true"] { @apply border-red-700; }
+  .eyebrow { @apply text-[10px] font-semibold tracking-[0.18em] text-brand; }
+  .skip-link {
+    @apply fixed top-3 left-3 z-50 -translate-y-24 rounded-md bg-ink px-4 py-3 text-sm text-white focus:translate-y-0;
+  }
+}
+
+.geometric-art {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 1.2fr;
+  grid-template-rows: 1fr 0.4fr;
+  aspect-ratio: 2.15;
+  gap: 10px;
+}
+.art-arch { background: #e7dcc7; border-radius: 100px 100px 5px 5px; display: flex; align-items: flex-end; justify-content: center; }
+.art-arch div { background: #faf9f6; width: 50%; height: 70%; border-radius: 100px 100px 0 0; }
+.art-circle { background: #c65d3b; border-radius: 50%; align-self: center; aspect-ratio: 1; }
+.art-window { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.art-window span { background: #81b29a; border-radius: 3px; }
+.art-window span:first-child { border-radius: 60px 3px 3px; }
+.art-window span:last-child { border-radius: 3px 3px 60px; }
+.art-step { background: #d6dfd2; border-radius: 4px; }
+.art-bar { background: #e7dcc7; border-radius: 4px; }
+.art-small-circle { background: #e6b298; border-radius: 4px 4px 60px 4px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
