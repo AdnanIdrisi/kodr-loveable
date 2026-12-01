@@ -161,7 +161,7 @@ pods/
 │   └── routes/
 │       ├── git.js        POST /commit, GET /history, POST /restore
 │       ├── cli.js        POST /exec (allow-listed npm commands)
-│       └── fs.js         PUT /files (file-system area, owned by another student)
+│       └── fs.js         GET /files, GET /tree, PUT /files, DELETE /files
 ├── Dockerfile            Builds the container image (Node 22 + git + tini)
 ├── .dockerignore         Keeps node_modules, the boilerplate and build output out of the image
 ├── pod.yml               A test Pod + Service for Docker Desktop Kubernetes
@@ -219,7 +219,30 @@ curl -X POST localhost:8357/restore -H "Content-Type: application/json" \
 - Already at that version: `{ "ok": true, "restored": false, "reason": "already at that version" }`
 - Unknown version: `404`. Not a valid id: `400`.
 
-### `PUT /files` (file-system area)
+### File-system endpoints
+
+All paths are **relative to the project root** (`app/page.js`, not `/workspace/project/app/page.js`). Paths that leave the project (`../`) or point into `node_modules/`, `.next/` or `.git/` are rejected with `400`.
+
+#### `GET /tree?path=app`
+List files (recursively). `path` is optional; without it, the whole project is listed. `node_modules`, `.next` and `.git` are skipped. At most 2,000 entries (`truncated: true` if cut).
+```bash
+curl "localhost:8357/tree?path=app"
+```
+```json
+{ "ok": true, "files": ["app/favicon.ico", "app/globals.css", "app/layout.js", "app/page.js"], "truncated": false }
+```
+
+#### `GET /files?path=app/page.js`
+Read one file (UTF-8, max 1 MB).
+```bash
+curl "localhost:8357/files?path=app/layout.js"
+```
+```json
+{ "ok": true, "path": "app/layout.js", "size": 624, "content": "import { Geist } ..." }
+```
+`404` if it doesn't exist, `400` if it's a folder (use `/tree`), `413` if larger than 1 MB.
+
+#### `PUT /files`
 Write one or more files into the project.
 ```bash
 curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
@@ -228,7 +251,18 @@ curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
 ```json
 { "ok": true, "written": ["app/page.js"] }
 ```
-Paths must stay inside the project. `../`, `node_modules/`, `.next/` and `.git/` are rejected with `400`.
+Folders are created as needed (`app/about/page.js` creates `app/about/`). **All-or-nothing:** if any file in the batch is invalid, nothing is written.
+
+#### `DELETE /files`
+Delete files or whole folders.
+```bash
+curl -X DELETE localhost:8357/files -H "Content-Type: application/json" \
+  -d '{"paths":["app/about","app/old.js"]}'
+```
+```json
+{ "ok": true, "deleted": ["app/about"], "notFound": ["app/old.js"] }
+```
+All paths are checked first; if any is invalid, nothing is deleted. Paths that don't exist are listed in `notFound` (not an error).
 
 ### `POST /exec` (CLI)
 Run an allow-listed command in the project folder (`/workspace/project`).
@@ -269,7 +303,7 @@ Allowed flags: `-D`, `--save-dev`, `-E`, `--save-exact`, `-S`, `--save`, `--no-a
 - After installing, call `/commit` so the new `package.json` is saved in the version history.
 
 ### Errors
-- `503` from `/commit`, `/history`, `/restore` and `/exec` while the project is still being prepared.
+- `503` from every endpoint except `/health` while the project is still being prepared.
 - `500` with `{ "ok": false, "error": "…" }` if something unexpected fails. The server keeps running.
 
 ---
@@ -438,7 +472,7 @@ Two commits running together would fight over git's lock file. A small queue run
 |---|---|
 | **Sync container** (teammate) | Mount the volume named **`sync`** at **`/sync`**. Init: put this project's bundle (or the default one) at **`/sync/repo.bundle`**. Main: upload `/sync/repo.bundle` whenever it changes; ignore `*.tmp` files. |
 | **Router** (teammate) | Pod and Service are named **`project-<mongoId>`**. `<id>.preview.…` goes to port **3000**, `<id>.fs.…` to port **8357**. Preview traffic needs WebSocket support (hot reload). |
-| **Agent tools: file system / CLI** (another student) | The CLI tool calls **`POST /exec`**; the file tool calls **`PUT /files`**. More routes can be added in **`server/routes/`** (`fs.js` has the `safePath` check). |
+| **Agent tools** (another student) | The tools only call this API: file tools use **`GET /tree`**, **`GET /files`**, **`PUT /files`**, **`DELETE /files`**; the CLI tool uses **`POST /exec`**. All endpoints live in this mini server. |
 | **Backend / AI agent** | Calls `PUT /files` and `POST /exec` while working, then `POST /commit` once per finished request. Uses `/history` and `/restore` for version history. |
 
 Kubernetes **Service names must start with a letter**, and MongoDB ids start with a digit, so names are `project-<mongoId>`, not `<mongoId>-service`.
@@ -464,6 +498,7 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 **Tested**
 - Startup from the default bundle; the preview loads.
 - Commit, history and restore, including edge cases (unknown version, invalid id, unsaved edits).
+- File endpoints: list, read, write and delete, including rejected paths (`../`, `.git`, `node_modules`), folders, missing files, and all-or-nothing batches.
 - `/exec`: `npm install` / `uninstall` / `ls` / `run lint`, a failing install (exit code returned), and every rejected case (other programs, `run dev`, shell characters, git/path packages, unknown flags).
 - The bundle is rebuilt after every commit and restore, and a fresh clone of it has the full history.
 - A new pod restoring from only the bundle, the missing-bundle error, and graceful shutdown.

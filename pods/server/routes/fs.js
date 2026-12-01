@@ -1,11 +1,17 @@
-// File system routes — this area is owned by the fs/CLI student.
-// It holds the PUT /files endpoint built earlier (step 2.2) so they can build on it.
+// File-system routes: read, list, write and delete files in the user's project.
+// The AI agent's file tools call these. Every path is checked by safePath, so nothing
+// outside the project (or inside node_modules / .next / .git) can be touched.
 import { Router } from "express";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { PROJECT_DIR } from "../config.js";
+import { state } from "../lib/state.js";
 
 export const fsRoutes = Router();
+
+const BLOCKED_TOP = ["node_modules", ".next", ".git"];
+const MAX_READ_BYTES = 1024 * 1024; // 1 MB
+const MAX_TREE_ENTRIES = 2000;
 
 // Turn a relative path from the agent into a safe absolute path inside the project
 export function safePath(relPath) {
@@ -17,13 +23,70 @@ export function safePath(relPath) {
     throw new Error(`path escapes workspace: ${relPath}`);
   }
   const top = path.relative(PROJECT_DIR, abs).split(path.sep)[0];
-  if (["node_modules", ".next", ".git"].includes(top)) {
+  if (BLOCKED_TOP.includes(top)) {
     throw new Error(`not allowed: ${relPath}`);
   }
   return abs;
 }
 
-// Agent sends: { files: [{ path: "app/page.js", content: "..." }] }
+const toRel = (abs) => path.relative(PROJECT_DIR, abs).split(path.sep).join("/");
+
+// File routes need the project to exist (it is cloned from the bundle at startup)
+fsRoutes.use(["/files", "/tree"], (req, res, next) => {
+  if (state.phase !== "ready") {
+    return res.status(503).json({ ok: false, error: `project not ready (${state.phase})` });
+  }
+  next();
+});
+
+// GET /files?path=app/page.js → read one file
+fsRoutes.get("/files", async (req, res) => {
+  let abs;
+  try {
+    abs = safePath(req.query.path);
+  } catch (err) {
+    return res.status(400).json({ ok: false, error: err.message });
+  }
+  const stat = await fs.stat(abs).catch(() => null);
+  if (!stat) return res.status(404).json({ ok: false, error: `not found: ${req.query.path}` });
+  if (stat.isDirectory()) return res.status(400).json({ ok: false, error: `is a directory: ${req.query.path} (use GET /tree)` });
+  if (stat.size > MAX_READ_BYTES) return res.status(413).json({ ok: false, error: `file too large (${stat.size} bytes, max ${MAX_READ_BYTES})` });
+
+  const content = await fs.readFile(abs, "utf8");
+  res.json({ ok: true, path: toRel(abs), size: stat.size, content });
+});
+
+// GET /tree?path=app → list files (recursively), skipping node_modules / .next / .git
+fsRoutes.get("/tree", async (req, res) => {
+  let root = PROJECT_DIR;
+  if (req.query.path) {
+    try {
+      root = safePath(req.query.path);
+    } catch (err) {
+      return res.status(400).json({ ok: false, error: err.message });
+    }
+  }
+  const rootStat = await fs.stat(root).catch(() => null);
+  if (!rootStat?.isDirectory()) return res.status(404).json({ ok: false, error: `not a folder: ${req.query.path}` });
+
+  const files = [];
+  let truncated = false;
+  async function walk(dir) {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (files.length >= MAX_TREE_ENTRIES) { truncated = true; return; }
+      const abs = path.join(dir, entry.name);
+      if (dir === PROJECT_DIR && BLOCKED_TOP.includes(entry.name)) continue;
+      if (entry.isDirectory()) await walk(abs);
+      else if (entry.isFile()) files.push(toRel(abs));
+    }
+  }
+  await walk(root);
+  res.json({ ok: true, files, truncated });
+});
+
+// PUT /files { files: [{ path: "app/page.js", content: "..." }] } → write files
 fsRoutes.put("/files", async (req, res) => {
   const files = req.body?.files;
   if (!Array.isArray(files) || files.length === 0) {
@@ -46,5 +109,31 @@ fsRoutes.put("/files", async (req, res) => {
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, content, "utf8");
   }
-  res.json({ ok: true, written: files.map((f) => f.path) });
+  res.json({ ok: true, written: targets.map(([abs]) => toRel(abs)) });
+});
+
+// DELETE /files { paths: ["app/old/page.js", "app/old"] } → delete files or folders
+fsRoutes.delete("/files", async (req, res) => {
+  const paths = req.body?.paths;
+  if (!Array.isArray(paths) || paths.length === 0) {
+    return res.status(400).json({ ok: false, error: "body must be { paths: [\"...\"] }" });
+  }
+
+  // check every path first — reject the whole batch if any is invalid
+  let targets;
+  try {
+    targets = paths.map((p) => safePath(p));
+  } catch (err) {
+    return res.status(400).json({ ok: false, error: err.message });
+  }
+
+  const deleted = [];
+  const notFound = [];
+  for (const abs of targets) {
+    const exists = await fs.stat(abs).catch(() => null);
+    if (!exists) { notFound.push(toRel(abs)); continue; }
+    await fs.rm(abs, { recursive: true, force: true });
+    deleted.push(toRel(abs));
+  }
+  res.json({ ok: true, deleted, notFound });
 });
