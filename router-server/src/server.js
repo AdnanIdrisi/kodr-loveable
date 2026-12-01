@@ -1,6 +1,6 @@
 import http from "node:http";
-import dotenv from "dotenv";
 
+import { env } from "./config/env.js";
 import { extractProjectId } from "./utils/hostname.js";
 
 import {
@@ -9,28 +9,16 @@ import {
 
 import { proxy } from "./proxy/reverse-proxy.js";
 
-dotenv.config();
-
-const PORT = Number(process.env.PORT || 8080);
-
-const BASE_DOMAIN = process.env.PREVIEW_BASE_DOMAIN;
-
-const NAMESPACE = process.env.K8S_NAMESPACE || "default";
-
-const PROJECT_PORT = Number(
-    process.env.PROJECT_SERVICE_PORT || 80
-);
-
 function getTarget(req) {
     const projectId = extractProjectId(
         req.headers.host,
-        BASE_DOMAIN
+        env.previewBaseDomain
     );
 
     return resolveProjectTarget(
         projectId,
-        NAMESPACE,
-        PROJECT_PORT
+        env.k8sNamespace,
+        env.projectServicePort
     );
 }
 
@@ -75,6 +63,6 @@ server.on("upgrade", (req, socket, head) => {
     });
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-    console.log(`Router Server running on port ${PORT}`);
+server.listen(env.port, "0.0.0.0", () => {
+    console.log(`Router Server running on port ${env.port}`);
 });
