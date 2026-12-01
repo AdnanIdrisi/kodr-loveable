@@ -1,8 +1,0 @@
-# Only server/ goes into the image. The Next.js boilerplate is delivered as a bundle, not baked in.
-workspace
-sync
-**/node_modules
-**/.next
-**/.DS_Store
-pod.yml
-README.md

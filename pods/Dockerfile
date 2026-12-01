@@ -1,8 +1,8 @@
 # App container: mini HTTP server (:8357) + next dev (:3000)
 # Build from the repo root:  docker build -t kodr-preview:dev ./pods
 #
-# The user's project is NOT baked in. At runtime the sync init container puts a bundle in
-# /workspace/sync/, and the mini server clones it into /workspace/project.
+# The user's project is NOT baked in. At runtime the sync init container puts repo.bundle in
+# the shared "sync" volume (/sync), and the mini server clones it into /workspace/project.
 
 # glibc base (not alpine): Next.js/Turbopack and Tailwind ship native binaries for it
 FROM node:22-slim
@@ -21,10 +21,11 @@ RUN npm ci --omit=dev --no-audit --no-fund
 
 COPY server/ ./
 
-# The shared volume is mounted here; owned by the non-root "node" user (UID 1000)
-RUN mkdir -p /workspace && chown node:node /workspace
+# Volume mount points, owned by the non-root "node" user (UID 1000)
+RUN mkdir -p /workspace /sync && chown node:node /workspace /sync
 
 ENV WORKSPACE=/workspace \
+    SYNC_DIR=/sync \
     NEXT_TELEMETRY_DISABLED=1
 
 USER node

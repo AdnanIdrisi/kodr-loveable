@@ -3,7 +3,7 @@
 #
 # Before applying, put the default bundle into a ConfigMap (stands in for S3):
 #   node backend/scripts/create-default-bundle.js
-#   kubectl create configmap default-bundle --from-file=repo.bundle=pods/sync/repo.bundle
+#   kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
 #   docker build -t kodr-preview:dev ./pods
 #   kubectl apply -f pods/pod.yml
 apiVersion: v1
@@ -16,36 +16,38 @@ metadata:
 spec:
   securityContext:
     runAsUser: 1000          # same user in every container,
-    runAsGroup: 1000         # so they can edit each other's files
-    fsGroup: 1000            # the volume is group-owned by 1000
+    runAsGroup: 1000         # so they can read/write each other's files
+    fsGroup: 1000            # volumes are group-owned by 1000
   terminationGracePeriodSeconds: 30
 
   volumes:
-    - name: workspace        # shared folder: project/ + sync/repo.bundle
-      emptyDir: {}
+    - name: sync             # SHARED: holds repo.bundle. Mounted in the app container
+      emptyDir: {}           # and in the sync containers (init + main).
+    - name: workspace        # app container only: the cloned Next.js project
+      emptyDir: {}           # (survives container restarts; no npm ci again)
     - name: default-bundle   # TEST ONLY: the default bundle from a ConfigMap
       configMap:
         name: default-bundle
 
   initContainers:
     # TEST ONLY — stands in for the sync container's init script.
-    # It copies the default bundle into the volume if there isn't one yet.
-    # In the real pod this is replaced by the sync teammate's init container,
-    # which downloads this project's bundle (or the default one) from S3.
+    # Copies the default bundle into the sync volume if there isn't one yet.
+    # In the real pod this is the sync teammate's init container, which downloads
+    # this project's bundle (or the default one) from S3 into the sync volume.
     - name: seed-bundle
       image: busybox:1.36
-      command: ["sh", "-c", "mkdir -p /workspace/sync && [ -f /workspace/sync/repo.bundle ] || cp /seed/repo.bundle /workspace/sync/repo.bundle"]
+      command: ["sh", "-c", "[ -f /sync/repo.bundle ] || cp /seed/repo.bundle /sync/repo.bundle"]
       volumeMounts:
-        - name: workspace
-          mountPath: /workspace
+        - name: sync
+          mountPath: /sync
         - name: default-bundle
           mountPath: /seed
 
-    # REAL POD: the sync teammate's containers go here, e.g.
-    # - name: sync-init        (downloads the bundle from S3, then exits)
+    # REAL POD: the sync teammate's init container
+    # - name: sync-init
     #   image: <sync image>
     #   command: [<init script>]
-    #   volumeMounts: [{ name: workspace, mountPath: /workspace }]
+    #   volumeMounts: [{ name: sync, mountPath: /sync }]
 
   containers:
     - name: app
@@ -59,9 +61,13 @@ spec:
       env:
         - name: WORKSPACE
           value: /workspace
+        - name: SYNC_DIR
+          value: /sync
       volumeMounts:
         - name: workspace
           mountPath: /workspace
+        - name: sync
+          mountPath: /sync
       livenessProbe:                   # mini server alive? (answers during npm ci too)
         httpGet:
           path: /health
@@ -79,10 +85,10 @@ spec:
         limits:
           memory: 2Gi
 
-    # REAL POD: the sync teammate's main container (watches the bundle, uploads to S3)
+    # REAL POD: the sync teammate's main container (watches /sync/repo.bundle, uploads to S3)
     # - name: sync
     #   image: <sync image>
-    #   volumeMounts: [{ name: workspace, mountPath: /workspace }]
+    #   volumeMounts: [{ name: sync, mountPath: /sync }]
 ---
 apiVersion: v1
 kind: Service
