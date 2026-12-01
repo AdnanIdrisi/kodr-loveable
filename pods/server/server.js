@@ -1,33 +1,33 @@
+// Mini HTTP server — the main process of the app container.
+// Core (this file): prepares the project from the bundle, starts and supervises next dev,
+// health check, graceful shutdown. Feature routes live in routes/.
 import express from "express";
 import { spawn } from "node:child_process";
 import path from "node:path";
-import fs from "node:fs/promises";
+import { WORKSPACE, PROJECT_DIR, NEXT_PORT, CONTROL_PORT } from "./config.js";
+import { state } from "./lib/state.js";
+import { prepareProject } from "./lib/project.js";
+import { gitRoutes } from "./routes/git.js";
+import { fsRoutes } from "./routes/fs.js";
 
-const WORKSPACE = path.resolve(process.env.WORKSPACE || "/workspace");
-const NEXT_PORT = 3000;
-const CONTROL_PORT = 8357;
-
-let next = null;
-let shuttingDown = false; // NEW (2.3): true when we stop on purpose
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)); // NEW (2.4)
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function startNext() {
-  const bin = path.join(WORKSPACE, "node_modules", ".bin", "next");
-  next = spawn(bin, ["dev", "-H", "0.0.0.0", "-p", String(NEXT_PORT)], {
-    cwd: WORKSPACE,
+  const bin = path.join(PROJECT_DIR, "node_modules", ".bin", "next");
+  const next = spawn(bin, ["dev", "-H", "0.0.0.0", "-p", String(NEXT_PORT)], {
+    cwd: PROJECT_DIR,
     stdio: "inherit",
   });
+  state.next = next;
   console.log(`[mini] next dev started (pid ${next.pid})`);
 
   next.on("exit", (code, signal) => {
     console.log(`[mini] next dev exited (code ${code}, signal ${signal})`);
-    next = null;
-    // NEW (2.3): unexpected death → exit, so Kubernetes restarts the container
-    if (!shuttingDown) {
-      console.error(
-        "[mini] next dev died unexpectedly, exiting so Kubernetes restarts the container",
-      );
+    state.next = null;
+    // Unexpected death → exit, so Kubernetes restarts the container (with backoff).
+    // Next.js survives code errors by itself; this only happens if its process dies.
+    if (state.phase !== "stopping") {
+      console.error("[mini] next dev died unexpectedly, exiting so Kubernetes restarts the container");
       process.exit(1);
     }
   });
@@ -36,73 +36,44 @@ function startNext() {
 const app = express();
 app.use(express.json({ limit: "5mb" }));
 
+// Liveness probe. Answers during preparation too, so a long npm install isn't mistaken for a dead server.
 app.get("/health", (req, res) => {
-  res.json({ ok: true, next: next ? "running" : "stopped" });
+  res.json({ ok: true, phase: state.phase, next: state.next ? "running" : "stopped" });
 });
 
-function safePath(relPath) {
-  if (typeof relPath !== "string" || relPath.length === 0) {
-    throw new Error("path must be a non-empty string");
-  }
-  const abs = path.resolve(WORKSPACE, relPath);
-  if (!abs.startsWith(WORKSPACE + path.sep)) {
-    throw new Error(`path escapes workspace: ${relPath}`);
-  }
-  const top = path.relative(WORKSPACE, abs).split(path.sep)[0];
-  if (["node_modules", ".next", ".git"].includes(top)) {
-    throw new Error(`not allowed: ${relPath}`);
-  }
-  return abs;
-}
+app.use(gitRoutes);
+app.use(fsRoutes);
 
-app.put("/files", async (req, res) => {
-  const files = req.body?.files;
-  if (!Array.isArray(files) || files.length === 0) {
-    return res.status(400).json({
-      ok: false,
-      error: "body must be { files: [{ path, content }] }",
-    });
-  }
+// Errors thrown in async routes (Express 5 forwards them here)
+app.use((err, req, res, next) => {
+  console.error("[mini] request failed:", err.message);
+  res.status(500).json({ ok: false, error: err.message });
+});
 
-  const targets = [];
+// Listen first, then prepare: /health must answer while the bundle is cloned and npm installs.
+const server = app.listen(CONTROL_PORT, "0.0.0.0", async () => {
+  console.log(`[mini] control server on :${CONTROL_PORT} (pid ${process.pid}), workspace = ${WORKSPACE}`);
   try {
-    for (const f of files) {
-      if (typeof f.content !== "string")
-        throw new Error(`content must be a string: ${f.path}`);
-      targets.push([safePath(f.path), f.content]);
-    }
+    await prepareProject();
+    if (state.phase === "stopping") return;
+    state.phase = "ready";
+    startNext();
   } catch (err) {
-    return res.status(400).json({ ok: false, error: err.message });
+    console.error("[mini] failed to prepare project:", err.message);
+    process.exit(1); // Kubernetes restarts the container and we try again
   }
-
-  for (const [abs, content] of targets) {
-    await fs.mkdir(path.dirname(abs), { recursive: true });
-    await fs.writeFile(abs, content, "utf8");
-  }
-  res.json({ ok: true, written: files.map((f) => f.path) });
 });
 
-// NEW (2.4): keep a reference to the server, print our own pid
-const server = app.listen(CONTROL_PORT, "0.0.0.0", () => {
-  console.log(
-    `[mini] control server on :${CONTROL_PORT} (pid ${process.pid}), workspace = ${WORKSPACE}`,
-  );
-  startNext();
-});
-
-// NEW (2.4): stop next dev — SIGTERM up to 3 times (2s apart), then SIGKILL
+// Stop next dev: SIGTERM up to 3 times (2s apart), then SIGKILL.
 async function stopNext() {
-  if (!next) return;
-  const child = next;
+  const child = state.next;
+  if (!child) return;
   const exited = new Promise((resolve) => child.once("exit", resolve));
 
   for (let attempt = 1; attempt <= 3; attempt++) {
     console.log(`[mini] SIGTERM to next dev (attempt ${attempt}/3)`);
     child.kill("SIGTERM");
-    const stopped = await Promise.race([
-      exited.then(() => true),
-      sleep(2000).then(() => false),
-    ]);
+    const stopped = await Promise.race([exited.then(() => true), sleep(2000).then(() => false)]);
     if (stopped) return;
   }
 
@@ -111,12 +82,13 @@ async function stopNext() {
   await exited;
 }
 
-// NEW (2.4): graceful shutdown when Kubernetes (SIGTERM) or Ctrl+C (SIGINT) asks
+// Graceful shutdown: Kubernetes sends SIGTERM (Ctrl+C sends SIGINT).
 async function shutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
+  if (state.phase === "stopping") return;
+  state.phase = "stopping";
   console.log(`[mini] ${signal} received, shutting down`);
 
+  // Never take longer than 10s (Kubernetes SIGKILLs at 30s; the sync container needs the rest)
   setTimeout(() => {
     console.error("[mini] shutdown timed out, forcing exit");
     process.exit(1);
