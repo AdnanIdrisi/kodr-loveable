@@ -33,6 +33,9 @@ spec:
             - name: PREVIEW_BASE_DOMAIN
               value: "preview.example.com"
 
+            - name: FS_BASE_DOMAIN
+              value: "fs.example.com"
+
             - name: K8S_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -40,6 +43,9 @@ spec:
 
             - name: PROJECT_SERVICE_PORT
               value: "80"
+
+            - name: FS_SERVICE_PORT
+              value: "8357"
 
           resources:
             requests:

@@ -1,68 +1,93 @@
 import http from "node:http";
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
-import { env } from "./config/env.js";
-import { extractProjectId } from "./utils/hostname.js";
+import { parseProjectHost } from "./utils/hostname.js";
+import { resolveRouteTarget } from "./services/project-resolver.js";
+import { createReverseProxy } from "./proxy/reverse-proxy.js";
 
-import {
-    resolveProjectTarget
-} from "./services/project-resolver.js";
+/**
+ * Creates the HTTP and WebSocket router server for preview and file-system domains.
+ */
+export function createRouterServer({
+    config,
+    proxy = createReverseProxy(),
+    resolveTarget = resolveRouteTarget
+}) {
+    function getTarget(req) {
+        const route = parseProjectHost(req.headers.host, {
+            preview: config.previewBaseDomain,
+            fs: config.fsBaseDomain
+        });
 
-import { proxy } from "./proxy/reverse-proxy.js";
+        return {
+            ...route,
+            target: resolveTarget(route, config)
+        };
+    }
 
-function getTarget(req) {
-    const projectId = extractProjectId(
-        req.headers.host,
-        env.previewBaseDomain
-    );
+    const server = http.createServer((req, res) => {
+        if (req.url === "/healthz") {
+            return res.writeHead(200).end("OK");
+        }
 
-    return resolveProjectTarget(
-        projectId,
-        env.k8sNamespace,
-        env.projectServicePort
-    );
+        let resolved;
+
+        try {
+            resolved = getTarget(req);
+        } catch (error) {
+            return res.writeHead(400).end(error.message);
+        }
+
+        console.log({
+            host: req.headers.host,
+            domainType: resolved.domainType,
+            projectId: resolved.projectId,
+            target: resolved.target
+        });
+
+        proxy.web(req, res, {
+            target: resolved.target
+        });
+    });
+
+    // Handle WebSocket upgrade requests separately.
+    server.on("upgrade", (req, socket, head) => {
+        let resolved;
+
+        try {
+            resolved = getTarget(req);
+        } catch {
+            socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+            return socket.destroy();
+        }
+
+        console.log({
+            event: "ws_upgrade",
+            host: req.headers.host,
+            domainType: resolved.domainType,
+            projectId: resolved.projectId,
+            target: resolved.target
+        });
+
+        proxy.ws(req, socket, head, {
+            target: resolved.target
+        });
+    });
+
+    return server;
 }
 
-const server = http.createServer((req, res) => {
+const isMainModule = Boolean(
+    process.argv[1] &&
+    pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url
+);
 
-    if (req.url === "/healthz") {
-        return res.writeHead(200).end("OK");
-    }
+if (isMainModule) {
+    const { env } = await import("./config/env.js");
+    const server = createRouterServer({ config: env });
 
-    let target;
-
-    try {
-        target = getTarget(req);
-    } catch (error) {
-        return res.writeHead(400).end(error.message);
-    }
-
-    console.log({
-        host: req.headers.host,
-        target
+    server.listen(env.port, "0.0.0.0", () => {
+        console.log(`Router Server running on port ${env.port}`);
     });
-
-    proxy.web(req, res, {
-        target
-    });
-});
-
-// Handle WebSocket upgrade requests separately.
-server.on("upgrade", (req, socket, head) => {
-
-    let target;
-
-    try {
-        target = getTarget(req);
-    } catch {
-        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
-        return socket.destroy();
-    }
-
-    proxy.ws(req, socket, head, {
-        target
-    });
-});
-
-server.listen(env.port, "0.0.0.0", () => {
-    console.log(`Router Server running on port ${env.port}`);
-});
+}
