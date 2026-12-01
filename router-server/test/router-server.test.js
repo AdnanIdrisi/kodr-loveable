@@ -202,6 +202,8 @@ async function createProjectUpstreams(projectTag) {
             upstream: "nextjs",
             url: req.url,
             method: req.method,
+            connectionHeader: req.headers.connection,
+            remotePort: req.socket.remotePort,
             forwardedHost: req.headers["x-forwarded-host"],
             customHeader: req.headers["x-test-header"]
         }));
@@ -493,5 +495,24 @@ describe("router-server HTTP & WebSocket integration", () => {
 
         assert.equal(result.statusLine, "HTTP/1.1 400 Bad Request");
         assert.equal(result.payload, null);
+    });
+
+    it("reuses pooled keep-alive upstream TCP connections across sequential requests", async () => {
+        const first = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/asset-1.js"
+        });
+        const second = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/asset-2.js"
+        });
+
+        const firstBody = JSON.parse(first.body);
+        const secondBody = JSON.parse(second.body);
+        assert.equal(firstBody.connectionHeader, "keep-alive");
+        assert.equal(secondBody.connectionHeader, "keep-alive");
+        assert.equal(firstBody.remotePort, secondBody.remotePort);
     });
 });

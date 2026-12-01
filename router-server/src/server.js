@@ -75,6 +75,10 @@ export function createRouterServer({
         });
     });
 
+    server.on("close", () => {
+        proxy.options?.agent?.destroy?.();
+    });
+
     return server;
 }
 

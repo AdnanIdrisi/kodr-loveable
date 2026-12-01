@@ -1,10 +1,25 @@
+import http from "node:http";
 import httpProxy from "http-proxy";
 
 /**
- * Creates a configured http-proxy instance with HTTP and WebSocket error handling.
+ * Creates a pooled HTTP agent to reuse upstream TCP connections and avoid socket exhaustion.
  */
-export function createReverseProxy() {
+export function createProxyAgent() {
+    return new http.Agent({
+        keepAlive: true,
+        keepAliveMsecs: 1000,
+        maxSockets: 100,
+        maxFreeSockets: 256,
+        maxTotalSockets: 1024
+    });
+}
+
+/**
+ * Creates a configured http-proxy instance with connection pooling and HTTP/WebSocket error handling.
+ */
+export function createReverseProxy({ agent = createProxyAgent() } = {}) {
     const proxyServer = httpProxy.createProxyServer({
+        agent,
         changeOrigin: true,
         xfwd: true,
         ws: true,
