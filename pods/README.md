@@ -1,129 +1,430 @@
-# Preview pod — app container
+# Preview Pod — App Container
 
-Each project gets its own pod. This folder is the **app container**: a mini HTTP server
-that rebuilds the user's Next.js project from a git bundle, runs `next dev` for the live
-preview, and keeps the project's version history (commit / history / restore).
+This folder builds the **app container** that runs inside every project's **preview pod** in Kodr Loveable, a Lovable-style AI website builder.
+
+When a user builds a website by chatting with the AI, this container:
+
+1. **Rebuilds the user's Next.js project** from a saved copy (a *git bundle*).
+2. **Runs a live preview** of the site with `next dev`, so changes appear in the browser within a second.
+3. **Keeps a version history** of every change, so the user can go back to any earlier version ("the red button was better, go back").
+
+> **In one sentence:** the AI edits files, the preview updates live, every finished change is saved as a version, and the whole history is packed into one file that gets backed up to S3.
+
+---
+
+## Contents
+
+1. [The big picture](#1-the-big-picture)
+2. [Key ideas, explained simply](#2-key-ideas-explained-simply)
+3. [What happens, step by step](#3-what-happens-step-by-step)
+4. [Folder layout](#4-folder-layout)
+5. [API reference](#5-api-reference)
+6. [Configuration](#6-configuration)
+7. [Run it yourself](#7-run-it-yourself)
+8. [Try the features (walkthrough)](#8-try-the-features-walkthrough)
+9. [The default bundle](#9-the-default-bundle)
+10. [Design decisions (why it works this way)](#10-design-decisions-why-it-works-this-way)
+11. [How the other parts connect](#11-how-the-other-parts-connect)
+12. [Troubleshooting](#12-troubleshooting)
+13. [Status and limitations](#13-status-and-limitations)
+
+---
+
+## 1. The big picture
+
+Every project a user opens gets its **own pod** (a small group of containers in Kubernetes). This folder is one of the containers in that pod.
+
+```mermaid
+flowchart LR
+  U[User's browser] -->|abc123.preview.example.com| R[Router]
+  A[AI agent in backend] -->|abc123.fs.example.com| R
+  R -->|port 3000| N
+  R -->|port 8357| M
+  subgraph Pod["Pod: project-abc123"]
+    subgraph App["App container (this folder)"]
+      M[Mini HTTP server :8357] -->|starts & supervises| N[next dev :3000]
+    end
+    S[Sync container<br/>teammate's part]
+    V1[(volume: sync<br/>/sync/repo.bundle)]
+    V2[(volume: workspace<br/>/workspace/project)]
+    M --- V1
+    M --- V2
+    N --- V2
+    S --- V1
+  end
+  S <-->|download / upload| S3[(Amazon S3)]
+```
+
+Text version:
 
 ```
 Pod: project-<mongoId>
-├── sync container (teammate)  init: download bundle from S3 → main: upload bundle on change
-├── volume "sync"       (shared: app + sync containers)  /sync/repo.bundle  ← whole repo in one file
-├── volume "workspace"  (app container only)              /workspace/project ← Next.js app = git repo
+├── sync container (teammate)    init: download bundle from S3 → main: upload bundle when it changes
+├── volume "sync"      (shared by both containers)   /sync/repo.bundle    ← whole project history in one file
+├── volume "workspace" (app container only)          /workspace/project   ← the Next.js app (a git repo)
 └── app container (this folder)
-      node server.js  :8357  ──starts──▶  next dev  :3000
+      node server.js  :8357   ──starts──▶   next dev  :3000
 ```
 
-| Domain (via router) | Port | Served by |
+| Address (through the router) | Port | What answers |
 |---|---|---|
-| `<id>.preview.example.com` | 3000 | `next dev` — live preview |
-| `<id>.fs.example.com` | 8357 | mini HTTP server |
+| `<projectId>.preview.example.com` | **3000** | `next dev`: the live preview the user sees |
+| `<projectId>.fs.example.com` | **8357** | the mini HTTP server: files, commits, history, restore |
 
-## Folder layout
+---
+
+## 2. Key ideas, explained simply
+
+| Term | What it means here |
+|---|---|
+| **Pod** | A small group of containers that Kubernetes runs together on one machine. They can share folders (volumes). One pod per open project. |
+| **Container** | A packaged, isolated program with everything it needs (Node, git, our code). Built from the `Dockerfile`. |
+| **Volume** | A folder that containers in a pod can share. We use two `emptyDir` volumes: they start empty and live as long as the pod. |
+| **Mini HTTP server** | Our Node.js/Express server (`server/server.js`). It prepares the project, starts `next dev`, and exposes the API on port 8357. |
+| **`next dev`** | Next.js's development server. It shows the website and **hot reloads**: when a file changes, the page updates without a refresh. |
+| **Git repo** | The user's project folder is a git repository, so every saved change is a *commit* (a version) that we can go back to. |
+| **Git bundle** | The **entire** git repo (all files, all versions) packed into **one file**: `repo.bundle`. Easy to upload and download. `git clone repo.bundle` rebuilds the full project with its history. |
+| **Default bundle** | A bundle containing only the empty Next.js starter. Every new project starts from it. |
+| **Sync container** | A teammate's container. Before our container starts, it downloads the bundle from S3 into `/sync`. While the pod runs, it uploads the bundle back to S3 whenever it changes. |
+| **Init container** | A container that runs to completion **before** the main containers start. The sync container's download step runs this way, so the bundle is always ready when our server starts. |
+
+---
+
+## 3. What happens, step by step
+
+### 3.1 A project is opened (pod starts)
+
+1. **Sync init container** downloads this project's bundle from S3 into `/sync/repo.bundle`.
+   For a brand-new project there is no saved bundle, so it downloads the **default bundle** instead.
+2. **Our server starts** and immediately listens on port 8357, so the health check answers while setup is still running.
+3. **Restore the project:**
+   - If `/workspace/project/.git` already exists, the container was just restarted. Keep it as is.
+   - Otherwise, run `git clone /sync/repo.bundle /workspace/project`, which brings back every file and the full history.
+4. **Install packages:** if `node_modules` is missing, run `npm ci` (exact versions from `package-lock.json`). Bundles never contain `node_modules`, so this runs after every fresh clone.
+5. **Start `next dev`** on port 3000. The preview is now live.
+
+If there is no bundle at all, the server prints a clear error and exits. Kubernetes then restarts it and tries again.
+
+### 3.2 The AI changes the website
+
+1. The AI agent sends the new file contents (`PUT /files`).
+2. The files are written into `/workspace/project`.
+3. `next dev` notices the change and **hot reloads**. The user sees the update in about a second, with no refresh.
+
+### 3.3 A change is finished → save a version
+
+1. The backend calls `POST /commit` with a message, e.g. `"Add login page"`.
+2. The server runs `git add -A` and `git commit`. That's a new version.
+3. The server **rebuilds `/sync/repo.bundle`**.
+4. The sync container sees the new bundle and uploads it to S3. The work is now safe even if the pod disappears.
+
+One commit = one finished user request, not one per file, so the history reads like the user's requests.
+
+### 3.4 The user wants an older version back
+
+1. `GET /history` lists all versions, newest first.
+2. `POST /restore` with a version's id makes every file exactly like that version.
+3. The restore is saved as a **new commit**: `v1 → v2 → v3 → "Restore to v2"`. Nothing is deleted, so the user can change their mind again.
+4. Unsaved edits are auto-committed first, so nothing is lost. The bundle is rebuilt, and if that version used different packages, they are reinstalled.
+
+### 3.5 Something goes wrong, or the pod stops
+
+| Situation | What happens |
+|---|---|
+| The AI writes broken code | `next dev` shows an error in the preview but keeps running. It recovers when the code is fixed. |
+| The `next dev` process itself dies | The server exits with code 1. Kubernetes restarts the container, and the project is still in the `workspace` volume, so it comes back quickly. |
+| The pod is deleted (e.g. idle for 15 minutes) | Kubernetes sends **SIGTERM**. The server stops accepting requests, asks `next dev` to stop (SIGTERM up to 3 times, 2 s apart), force-kills it with **SIGKILL** if needed, and exits, always within 10 seconds. The latest bundle is already in S3. |
+| The user reopens the project later | A new pod starts. The sync init container downloads the latest bundle, and everything comes back with full history. |
+
+---
+
+## 4. Folder layout
 
 ```
 pods/
-├── workspace/        Next.js boilerplate — source of the default bundle
-├── server/
-│   ├── server.js     core: prepare project, start/supervise next dev, /health, shutdown
-│   ├── config.js     paths and ports
-│   ├── lib/git.js    git helper, atomic bundle writer, one-at-a-time queue
-│   ├── lib/project.js  startup: clone from bundle, npm ci
-│   ├── routes/git.js   /commit, /history, /restore
-│   └── routes/fs.js    /files (fs/CLI area — owned by another student)
-├── Dockerfile
-└── pod.yml           test Pod + Service for Docker Desktop Kubernetes
+├── workspace/            The Next.js starter app (boilerplate). Source of the default bundle.
+├── server/               The mini HTTP server (Node.js + Express 5, JavaScript ES modules)
+│   ├── server.js         Core: prepare project, start/supervise next dev, /health, shutdown
+│   ├── config.js         Paths and ports (read from environment variables)
+│   ├── lib/
+│   │   ├── git.js        Runs git safely, writes the bundle atomically, one git operation at a time
+│   │   ├── project.js    Startup: clone from the bundle, npm ci
+│   │   └── state.js      Shared state: phase (preparing / ready / stopping), next dev process
+│   └── routes/
+│       ├── git.js        POST /commit, GET /history, POST /restore
+│       └── fs.js         PUT /files (file-system area, owned by another student)
+├── Dockerfile            Builds the container image (Node 22 + git + tini)
+├── .dockerignore         Keeps node_modules, the boilerplate and build output out of the image
+├── pod.yml               A test Pod + Service for Docker Desktop Kubernetes
+└── README.md             This file
+
+backend/scripts/create-default-bundle.js   One-time script that creates the default bundle
 ```
 
-The default bundle is created by `backend/scripts/create-default-bundle.js`.
+---
 
-## Startup
+## 5. API reference
 
-1. The sync init container leaves a bundle at `/sync/repo.bundle` (the shared `sync` volume)
-   (this project's bundle from S3, or the default Next.js bundle for a new project).
-2. The mini server starts listening on 8357 (so `/health` answers during setup).
-3. `project/.git` exists → keep it (container restart). Otherwise → `git clone` the bundle.
-4. No `node_modules` → `npm ci` (bundles never contain `node_modules`).
-5. Start `next dev` on 3000.
+All endpoints are on port **8357** and use JSON.
 
-No bundle at all → exits with an error (Kubernetes retries).
+### `GET /health`
+Is the server alive, and how far along is it?
+```json
+{ "ok": true, "phase": "ready", "next": "running" }
+```
+- `phase`: `preparing` (cloning or installing) → `ready` → `stopping`
+- `next`: `running` or `stopped`
 
-## API (port 8357)
+Kubernetes calls this to check the container is alive. It answers during setup too.
 
-| Method | Path | Body | Does |
-|---|---|---|---|
-| GET | `/health` | — | `{ ok, phase: preparing\|ready\|stopping, next: running\|stopped }` |
-| POST | `/commit` | `{ "message": "Add login page" }` | `git add -A` + commit, then rebuild the bundle. `{ committed: false }` if nothing changed |
-| GET | `/history?limit=50` | — | Commits, newest first: `{ sha, short, message, date }` |
-| POST | `/restore` | `{ "commit": "7cda373" }` | Files become exactly that version, saved as a **new** commit (history is never rewritten). Uncommitted edits are auto-saved first. Rebuilds the bundle; reinstalls packages if `package.json` differs |
-| PUT | `/files` | `{ "files": [{ "path", "content" }] }` | Write files (fs area) |
+### `POST /commit`
+Save all current changes as a new version, then rebuild the bundle.
+```bash
+curl -X POST localhost:8357/commit -H "Content-Type: application/json" \
+  -d '{"message":"Add login page"}'
+```
+```json
+{ "ok": true, "committed": true, "sha": "7cda373" }
+```
+If nothing changed: `{ "ok": true, "committed": false }`.
 
-Git routes return `503` until the project is ready. Git operations run one at a time.
+### `GET /history?limit=50`
+List versions, newest first (default 50, max 500).
+```json
+{ "ok": true, "commits": [
+  { "sha": "2b4065b2f5…", "short": "2b4065b", "message": "Make button green", "date": "2026-12-01T13:41:39+05:30" },
+  { "sha": "7cda3733fb…", "short": "7cda373", "message": "Add login page",    "date": "2026-12-01T13:41:39+05:30" },
+  { "sha": "25f7486639…", "short": "25f7486", "message": "Initial Next.js boilerplate", "date": "…" }
+]}
+```
 
-**Bundle writes are atomic:** written to `repo.bundle.tmp`, then renamed. The sync container
-watches the file and only ever sees a complete bundle.
+### `POST /restore`
+Bring back an earlier version, saved as a new commit.
+```bash
+curl -X POST localhost:8357/restore -H "Content-Type: application/json" \
+  -d '{"commit":"7cda373"}'
+```
+```json
+{ "ok": true, "restored": true, "sha": "188849e", "from": "7cda373", "depsChanged": false }
+```
+- Already at that version: `{ "ok": true, "restored": false, "reason": "already at that version" }`
+- Unknown version: `404`. Not a valid id: `400`.
 
-## Lifecycle
+### `PUT /files` (file-system area)
+Write one or more files into the project.
+```bash
+curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
+  -d '{"files":[{"path":"app/page.js","content":"export default function P(){return <h1>Hi</h1>}"}]}'
+```
+```json
+{ "ok": true, "written": ["app/page.js"] }
+```
+Paths must stay inside the project. `../`, `node_modules/`, `.next/` and `.git/` are rejected with `400`.
 
-- **next dev dies** → the mini server exits (code 1) → Kubernetes restarts the container.
-  Next.js itself survives code errors; this only covers its process dying.
-- **SIGTERM** (pod deleted) → stop accepting requests → SIGTERM to next dev up to 3 times
-  (2 s apart) → SIGKILL if still alive → exit. Always under 10 s.
+### Errors
+- `503` from `/commit`, `/history` and `/restore` while the project is still being prepared.
+- `500` with `{ "ok": false, "error": "…" }` if something unexpected fails. The server keeps running.
 
-## Run on a Mac (no Docker)
+---
+
+## 6. Configuration
+
+Set with environment variables. The Docker image and `pod.yml` already set them.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WORKSPACE` | `/workspace` | The app container's own volume. The project is cloned into `WORKSPACE/project`. |
+| `SYNC_DIR` | `/sync` | The shared `sync` volume. The bundle is `SYNC_DIR/repo.bundle`. |
+| `NEXT_PORT` | `3000` | Port for `next dev` (the preview). |
+| `CONTROL_PORT` | `8357` | Port for the mini HTTP server. |
+
+---
+
+## 7. Run it yourself
+
+You need **Node.js 22**, **git**, and, for the container options, **Docker Desktop**.
+
+> **Windows users:** run the commands below in **Git Bash** or **WSL**. They use bash syntax. Running `node server.js` directly in PowerShell is not supported (Node's `.cmd` launchers on Windows). Docker and Kubernetes work on Windows exactly as shown.
+
+All commands start from the **repo root** (the folder containing `backend/`, `frontend/` and `pods/`).
+
+### Option A: directly with Node (fastest for development)
 
 ```bash
-# 1. create the default bundle (local only)
+# 1. Create the default bundle → pods/.dist/repo.bundle
 node backend/scripts/create-default-bundle.js
 
-# 2. make the two test "volumes" and play the sync init container by hand
+# 2. Make two test folders standing in for the two volumes,
+#    and put the bundle where the sync init container would
 mkdir -p ~/kodr-test/workspace ~/kodr-test/sync
-cp pods/.dist/repo.bundle ~/kodr-test/sync/repo.bundle
+cp pods/.dist/repo.bundle ~/kodr-test/sync/
 
-# 3. start the mini server
-cd pods/server && npm install
+# 3. Install the server's packages and start it
+cd pods/server
+npm install
 WORKSPACE=~/kodr-test/workspace SYNC_DIR=~/kodr-test/sync node server.js
 ```
+Wait for `✓ Ready`, then open **http://localhost:3000**. Stop with **Ctrl+C**.
 
-Test:
-```bash
-curl localhost:8357/health
-curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
-  -d '{"files":[{"path":"app/page.js","content":"export default function P(){return <button className=\"bg-red-500 p-4\">Login</button>}"}]}'
-curl -X POST localhost:8357/commit -H "Content-Type: application/json" -d '{"message":"Red login button"}'
-curl localhost:8357/history
-curl -X POST localhost:8357/restore -H "Content-Type: application/json" -d '{"commit":"<short sha>"}'
-```
-
-Simulate a new pod restoring from S3: stop the server, `rm -rf ~/kodr-test/workspace/project`,
-start again → it clones the latest bundle, with full history.
-
-## Run with Docker
+### Option B: with Docker (same as the real container)
 
 ```bash
+node backend/scripts/create-default-bundle.js
+mkdir -p ~/kodr-docker/workspace ~/kodr-docker/sync
+cp pods/.dist/repo.bundle ~/kodr-docker/sync/
+
 docker build -t kodr-preview:dev ./pods
 docker run --rm -p 3000:3000 -p 8357:8357 \
-  -v ~/kodr-test/workspace:/workspace -v ~/kodr-test/sync:/sync kodr-preview:dev
+  -v ~/kodr-docker/workspace:/workspace \
+  -v ~/kodr-docker/sync:/sync \
+  kodr-preview:dev
 ```
+Use **new, empty folders** for Docker. Don't reuse the Option A folders: their `node_modules` were installed for your OS, and the container runs Linux.
 
-## Run in Kubernetes (Docker Desktop)
+### Option C: in Kubernetes (Docker Desktop)
 
+Turn on Kubernetes in Docker Desktop (Settings → Kubernetes), then:
 ```bash
 node backend/scripts/create-default-bundle.js
 kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
 docker build -t kodr-preview:dev ./pods
 kubectl apply -f pods/pod.yml
-kubectl get pods -w                                   # wait for READY 1/1
+kubectl get pods -w                                     # wait for READY 1/1
 kubectl port-forward svc/project-test 3000:3000 8357:8357
 ```
-`pod.yml` uses a small busybox init container that copies the bundle from the ConfigMap into the `sync` volume —
-a stand-in for the sync init container until it is integrated.
+`pod.yml` uses a small **busybox** init container that copies the bundle from the ConfigMap into the `sync` volume. It stands in for the real sync init container until that is integrated.
 
-## Default bundle (backend)
+Clean up: `kubectl delete -f pods/pod.yml && kubectl delete configmap default-bundle`
+
+---
+
+## 8. Try the features (walkthrough)
+
+With the server running (any option above), open http://localhost:3000, and in a **second terminal**:
 
 ```bash
-node backend/scripts/create-default-bundle.js            # → pods/.dist/repo.bundle
+# 1. Change the page: the browser updates by itself
+curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
+  -d '{"files":[{"path":"app/page.js","content":"export default function P(){return <button className=\"bg-red-500 p-4 text-white\">Login</button>}"}]}'
+
+# 2. Save it as a version (the bundle is rebuilt)
+curl -X POST localhost:8357/commit -H "Content-Type: application/json" -d '{"message":"Red login button"}'
+
+# 3. Make it green and save again
+curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
+  -d '{"files":[{"path":"app/page.js","content":"export default function P(){return <button className=\"bg-green-500 p-4 text-white\">Login</button>}"}]}'
+curl -X POST localhost:8357/commit -H "Content-Type: application/json" -d '{"message":"Green login button"}'
+
+# 4. See the history
+curl localhost:8357/history
+
+# 5. Go back to the red version (use its "short" id from step 4)
+curl -X POST localhost:8357/restore -H "Content-Type: application/json" -d '{"commit":"<red short id>"}'
+```
+After step 5 the button is red again, and the history has a new "Restore to …" commit on top.
+
+**Simulate a brand-new pod restoring from S3:** stop the server, delete the project but keep the bundle (`rm -rf ~/kodr-test/workspace/project`), and start again. It clones the bundle and the full history is back.
+
+---
+
+## 9. The default bundle
+
+`backend/scripts/create-default-bundle.js` is run **once** (or whenever the starter app changes):
+
+1. Copies the boilerplate from `pods/workspace` (without `node_modules`, `.next`, `.git`).
+2. Makes it a git repo with one commit: *"Initial Next.js boilerplate"*.
+3. Packs it into `pods/.dist/repo.bundle` and checks the bundle is valid.
+4. With `--upload`, uploads it to S3 so the sync init container can download it for new projects.
+
+```bash
+node backend/scripts/create-default-bundle.js                    # create locally
+node backend/scripts/create-default-bundle.js --out ./my.bundle  # custom output path
+
+# upload to S3 (needs the AWS SDK; --no-save keeps backend/package.json unchanged)
+cd backend && npm install --no-save @aws-sdk/client-s3 && cd ..
 S3_BUCKET=<bucket> AWS_REGION=<region> node backend/scripts/create-default-bundle.js --upload
 ```
-Uploads to `s3://$S3_BUCKET/defaults/nextjs.bundle` (override with `DEFAULT_BUNDLE_KEY`).
-`--upload` needs the AWS SDK: `npm install --no-save @aws-sdk/client-s3` in `backend/`
-(`--no-save` installs it without changing the faculty's `package.json`).
+It uploads to `s3://$S3_BUCKET/defaults/nextjs.bundle` (change with `DEFAULT_BUNDLE_KEY`). AWS credentials come from the usual places: env vars, `~/.aws`, or the pod's IAM role.
+
+---
+
+## 10. Design decisions (why it works this way)
+
+**Why a mini server inside the pod, instead of the backend editing files directly?**
+The backend runs in a different pod and can't reach this pod's files. A small API next to the files is fast, can check every path, and can restart `next dev`.
+
+**Why `next dev` and not a production build?**
+Live preview needs hot reload. A production build means a full rebuild (10–60 s) on every change; `next dev` recompiles only the changed file in about a second.
+
+**Why are the server and `next dev` in the same container?**
+The server must start and stop `next dev`. A process can only control its own child process, and a process in another container isn't its child.
+
+**Why a git bundle instead of uploading the files?**
+A bundle is **one file** containing every file and every version. Uploading one file is simple, and the full history survives. Uploading thousands of small files would be slow and could leave S3 with a half-updated project.
+
+**Why "write to `.tmp`, then rename"?**
+The sync container watches `repo.bundle`. If it uploaded while the bundle was half-written, S3 would hold a broken file. Renaming is instant and all-or-nothing, so the sync container only ever sees a complete bundle.
+
+**Why is a restore a new commit instead of deleting newer versions?**
+So nothing is ever lost. The user can restore v2, then change their mind and restore v3.
+
+**Why two volumes?**
+The `sync` volume holds only the bundle, so the sync container never sees or touches project files. The `workspace` volume is private to this container, and it survives container restarts, so a restart doesn't need a fresh clone or `npm ci`.
+
+**Why does the server exit when `next dev` dies, instead of restarting it?**
+Kubernetes already restarts crashed containers, with increasing wait times (*CrashLoopBackOff*). Letting it do that is simpler, and the restarts are visible in `kubectl get pods`.
+
+**Why is git run with `execFile` and not through a shell?**
+Commit messages come from the AI or the user. Through a shell, a message like `x"; rm -rf /` could run as a command. `execFile` passes it as plain text.
+
+**Why one git operation at a time?**
+Two commits running together would fight over git's lock file. A small queue runs them in order.
+
+---
+
+## 11. How the other parts connect
+
+| Part (owner) | What it needs from this container |
+|---|---|
+| **Sync container** (teammate) | Mount the volume named **`sync`** at **`/sync`**. Init: put this project's bundle (or the default one) at **`/sync/repo.bundle`**. Main: upload `/sync/repo.bundle` whenever it changes; ignore `*.tmp` files. |
+| **Router** (teammate) | Pod and Service are named **`project-<mongoId>`**. `<id>.preview.…` goes to port **3000**, `<id>.fs.…` to port **8357**. Preview traffic needs WebSocket support (hot reload). |
+| **File system / CLI** (another student) | Add routes in **`server/routes/`**. `fs.js` already has `PUT /files` and the `safePath` check. |
+| **Backend / AI agent** | Calls `PUT /files` while working, then `POST /commit` once per finished request. Uses `/history` and `/restore` for version history. |
+
+Kubernetes **Service names must start with a letter**, and MongoDB ids start with a digit, so names are `project-<mongoId>`, not `<mongoId>-service`.
+
+---
+
+## 12. Troubleshooting
+
+| Problem | Cause | Fix |
+|---|---|---|
+| `EADDRINUSE: address already in use :3000` | Another program (often an old `npm run dev`) uses port 3000 | `lsof -i :3000`, then `kill <PID>` of the `LISTEN` line |
+| `no bundle at …/repo.bundle` | Nothing in the sync folder | Create the default bundle and copy it there (section 7) |
+| `EACCES: permission denied, open '/app/server.js'` | Old image built before the permissions fix | `git pull`, then `docker build` again |
+| Docker run fails with native-module errors | Reused a folder whose `node_modules` were installed on macOS/Windows | Use new, empty folders for Docker |
+| First page load is slow in Docker on Mac/Windows | The first compile reads thousands of files through the shared folder | Wait (later loads are fast), or use a Docker volume: `-v kodr-ws:/workspace` |
+| `503 project not ready` | Still cloning or running `npm ci` | Wait until `/health` shows `"phase":"ready"` |
+| `command not found` for a path command | Wrong folder | Run from the repo root |
+
+---
+
+## 13. Status and limitations
+
+**Tested**
+- Startup from the default bundle; the preview loads.
+- Commit, history and restore, including edge cases (unknown version, invalid id, unsaved edits).
+- The bundle is rebuilt after every commit and restore, and a fresh clone of it has the full history.
+- A new pod restoring from only the bundle, the missing-bundle error, and graceful shutdown.
+- Docker image builds and runs (startup from `/sync/repo.bundle`, `/health`, `/history`).
+
+**Not yet tested**
+- The pod in Kubernetes (`pod.yml`).
+- Uploading the default bundle to S3.
+
+**Not part of this folder**
+- The sync container, the router, the file-system/CLI endpoints, and creating pods from the backend on request.
+
+**Known limitations**
+- Every fresh pod runs `npm ci` (20–90 s), because bundles don't contain `node_modules`. A possible later improvement is baking the template's packages into the image.
+- Port 8357 is reachable through `<id>.fs.example.com`, so it still needs authentication (token check) before production use.
