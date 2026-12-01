@@ -7,6 +7,7 @@ When a user builds a website by chatting with the AI, this container:
 1. **Rebuilds the user's Next.js project** from a saved copy (a *git bundle*).
 2. **Runs a live preview** of the site with `next dev`, so changes appear in the browser within a second.
 3. **Keeps a version history** of every change, so the user can go back to any earlier version ("the red button was better, go back").
+4. **Runs safe CLI commands** for the AI, such as `npm install axios` when the code needs a new package.
 
 > **In one sentence:** the AI edits files, the preview updates live, every finished change is saved as a version, and the whole history is packed into one file that gets backed up to S3.
 
@@ -69,7 +70,7 @@ Pod: project-<mongoId>
 | Address (through the router) | Port | What answers |
 |---|---|---|
 | `<projectId>.preview.example.com` | **3000** | `next dev`: the live preview the user sees |
-| `<projectId>.fs.example.com` | **8357** | the mini HTTP server: files, commits, history, restore |
+| `<projectId>.fs.example.com` | **8357** | the mini HTTP server: files, CLI commands, commits, history, restore |
 
 ---
 
@@ -110,6 +111,13 @@ If there is no bundle at all, the server prints a clear error and exits. Kuberne
 1. The AI agent sends the new file contents (`PUT /files`).
 2. The files are written into `/workspace/project`.
 3. `next dev` notices the change and **hot reloads**. The user sees the update in about a second, with no refresh.
+
+### 3.2b The AI needs a new package
+
+1. The AI writes code that uses, say, `axios`.
+2. Its CLI tool calls `POST /exec` with `{ "command": "npm", "args": ["install", "axios"] }`.
+3. The server checks the command is allowed and runs it in the project folder. `package.json` and `node_modules` are updated, and `next dev` picks the package up.
+4. The result (exit code and output) goes back to the AI, so it can react to errors.
 
 ### 3.3 A change is finished → save a version
 
@@ -152,6 +160,7 @@ pods/
 │   │   └── state.js      Shared state: phase (preparing / ready / stopping), next dev process
 │   └── routes/
 │       ├── git.js        POST /commit, GET /history, POST /restore
+│       ├── cli.js        POST /exec (allow-listed npm commands)
 │       └── fs.js         PUT /files (file-system area, owned by another student)
 ├── Dockerfile            Builds the container image (Node 22 + git + tini)
 ├── .dockerignore         Keeps node_modules, the boilerplate and build output out of the image
@@ -221,8 +230,46 @@ curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
 ```
 Paths must stay inside the project. `../`, `node_modules/`, `.next/` and `.git/` are rejected with `400`.
 
+### `POST /exec` (CLI)
+Run an allow-listed command in the project folder (`/workspace/project`).
+```bash
+curl -X POST localhost:8357/exec -H "Content-Type: application/json" \
+  -d '{"command":"npm","args":["install","axios"]}'
+```
+```json
+{ "ok": true, "command": "npm", "args": ["install", "axios"], "exitCode": 0, "timedOut": false,
+  "stdout": "added 3 packages in 1s", "stderr": "", "durationMs": 1240 }
+```
+
+**Body**
+
+| Field | Required | Meaning |
+|---|---|---|
+| `command` | yes | Only `"npm"` |
+| `args` | yes | Array of strings, e.g. `["install", "axios"]` (max 20) |
+| `timeoutMs` | no | Default 120000 (2 min), max 300000 (5 min) |
+
+**What is allowed**
+
+| npm sub-command | Allowed arguments |
+|---|---|
+| `install` / `i` / `add` | registry package names with optional version (`axios`, `@scope/pkg`, `zod@^3`) and flags below |
+| `uninstall` / `un` / `remove` / `rm` | package names |
+| `ls` / `list` / `outdated` | package names (optional) |
+| `run` | only `lint` |
+
+Allowed flags: `-D`, `--save-dev`, `-E`, `--save-exact`, `-S`, `--save`, `--no-audit`, `--no-fund`, `--depth=0`, `--json`, `--legacy-peer-deps`.
+
+**Not allowed** (returns `400` with the reason): any other program (`rm`, `node`, `sh`, …), other npm sub-commands (`publish`, `exec`, …), `npm run dev` / `start` (next dev is already running on 3000), packages from paths, URLs or git (`../x`, `git+https://…`), and anything containing shell characters (`;`, `&&`, `|`).
+
+**Result**
+- `ok` is `true` only if the command exited with code 0 and didn't time out. A failing command still returns HTTP 200 with `ok: false`, its `exitCode` and `stderr`, so the AI can read the error.
+- `stdout` / `stderr` keep the last 20,000 characters.
+- Commands run **one at a time**, together with git operations, so `npm install` never changes `package.json` in the middle of a commit.
+- After installing, call `/commit` so the new `package.json` is saved in the version history.
+
 ### Errors
-- `503` from `/commit`, `/history` and `/restore` while the project is still being prepared.
+- `503` from `/commit`, `/history`, `/restore` and `/exec` while the project is still being prepared.
 - `500` with `{ "ok": false, "error": "…" }` if something unexpected fails. The server keeps running.
 
 ---
@@ -377,6 +424,9 @@ Kubernetes already restarts crashed containers, with increasing wait times (*Cra
 **Why is git run with `execFile` and not through a shell?**
 Commit messages come from the AI or the user. Through a shell, a message like `x"; rm -rf /` could run as a command. `execFile` passes it as plain text.
 
+**Why does `/exec` only allow a short list of npm commands?**
+The commands come from the AI. An open "run anything" endpoint would let a bad or confused request delete files, start servers that clash with `next dev`, or download code from anywhere. A fixed list, checked argument by argument and run without a shell, keeps the useful part (installing packages) and blocks the rest. New commands can be added to the list in `routes/cli.js` when needed.
+
 **Why one git operation at a time?**
 Two commits running together would fight over git's lock file. A small queue runs them in order.
 
@@ -388,8 +438,8 @@ Two commits running together would fight over git's lock file. A small queue run
 |---|---|
 | **Sync container** (teammate) | Mount the volume named **`sync`** at **`/sync`**. Init: put this project's bundle (or the default one) at **`/sync/repo.bundle`**. Main: upload `/sync/repo.bundle` whenever it changes; ignore `*.tmp` files. |
 | **Router** (teammate) | Pod and Service are named **`project-<mongoId>`**. `<id>.preview.…` goes to port **3000**, `<id>.fs.…` to port **8357**. Preview traffic needs WebSocket support (hot reload). |
-| **File system / CLI** (another student) | Add routes in **`server/routes/`**. `fs.js` already has `PUT /files` and the `safePath` check. |
-| **Backend / AI agent** | Calls `PUT /files` while working, then `POST /commit` once per finished request. Uses `/history` and `/restore` for version history. |
+| **Agent tools: file system / CLI** (another student) | The CLI tool calls **`POST /exec`**; the file tool calls **`PUT /files`**. More routes can be added in **`server/routes/`** (`fs.js` has the `safePath` check). |
+| **Backend / AI agent** | Calls `PUT /files` and `POST /exec` while working, then `POST /commit` once per finished request. Uses `/history` and `/restore` for version history. |
 
 Kubernetes **Service names must start with a letter**, and MongoDB ids start with a digit, so names are `project-<mongoId>`, not `<mongoId>-service`.
 
@@ -414,6 +464,7 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 **Tested**
 - Startup from the default bundle; the preview loads.
 - Commit, history and restore, including edge cases (unknown version, invalid id, unsaved edits).
+- `/exec`: `npm install` / `uninstall` / `ls` / `run lint`, a failing install (exit code returned), and every rejected case (other programs, `run dev`, shell characters, git/path packages, unknown flags).
 - The bundle is rebuilt after every commit and restore, and a fresh clone of it has the full history.
 - A new pod restoring from only the bundle, the missing-bundle error, and graceful shutdown.
 - Docker image builds and runs (startup from `/sync/repo.bundle`, `/health`, `/history`).
@@ -423,7 +474,7 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 - Uploading the default bundle to S3.
 
 **Not part of this folder**
-- The sync container, the router, the file-system/CLI endpoints, and creating pods from the backend on request.
+- The sync container, the router, the agent's file-system/CLI tools (they call this API), and creating pods from the backend on request.
 
 **Known limitations**
 - Every fresh pod runs `npm ci` (20–90 s), because bundles don't contain `node_modules`. A possible later improvement is baking the template's packages into the image.

@@ -9,6 +9,7 @@ import { state } from "./lib/state.js";
 import { prepareProject } from "./lib/project.js";
 import { gitRoutes } from "./routes/git.js";
 import { fsRoutes } from "./routes/fs.js";
+import { cliRoutes } from "./routes/cli.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -43,6 +44,7 @@ app.get("/health", (req, res) => {
 
 app.use(gitRoutes);
 app.use(fsRoutes);
+app.use(cliRoutes);
 
 // Errors thrown in async routes (Express 5 forwards them here)
 app.use((err, req, res, next) => {
