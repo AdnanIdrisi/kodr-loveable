@@ -21,6 +21,9 @@ RUN npm ci --omit=dev --no-audit --no-fund
 
 COPY server/ ./
 
+# Make the code readable by the non-root user, whatever permissions the files had on the host
+RUN chmod -R a+rX /app
+
 # Volume mount points, owned by the non-root "node" user (UID 1000)
 RUN mkdir -p /workspace /sync && chown node:node /workspace /sync
 
