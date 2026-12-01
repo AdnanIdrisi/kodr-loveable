@@ -2,7 +2,7 @@
 # Build from the repo root:  docker build -t kodr-preview:dev ./pods
 #
 # The user's project is NOT baked in. At runtime the sync init container puts a bundle in
-# /workspace/.sync/, and the mini server clones it into /workspace/project.
+# /workspace/sync/, and the mini server clones it into /workspace/project.
 
 # glibc base (not alpine): Next.js/Turbopack and Tailwind ship native binaries for it
 FROM node:22-slim

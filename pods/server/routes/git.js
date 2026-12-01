@@ -1,5 +1,5 @@
 // Version history routes: commit, history, restore.
-// Every commit or restore rebuilds .sync/project.bundle; the sync container sees the new
+// Every commit or restore rebuilds sync/repo.bundle; the sync container sees the new
 // bundle and uploads it to S3.
 import { Router } from "express";
 import { git, writeBundle, serialized, hasChanges, headShort } from "../lib/git.js";

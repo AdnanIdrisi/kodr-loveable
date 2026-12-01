@@ -34,7 +34,7 @@ const GIT_ENV = {
 };
 
 function parseArgs(argv) {
-  const args = { upload: false, out: path.join(REPO_ROOT, "pods", ".dist", "default.bundle") };
+  const args = { upload: false, out: path.join(REPO_ROOT, "pods", "sync", "repo.bundle") };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--upload") args.upload = true;
     else if (argv[i] === "--out") args.out = path.resolve(argv[++i]);

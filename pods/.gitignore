@@ -1,1 +1,3 @@
-.dist/
+# generated bundle (by backend/scripts/create-default-bundle.js)
+sync/repo.bundle
+sync/*.tmp

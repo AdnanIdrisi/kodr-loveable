@@ -1,6 +1,6 @@
 # Only server/ goes into the image. The Next.js boilerplate is delivered as a bundle, not baked in.
 workspace
-.dist
+sync
 **/node_modules
 **/.next
 **/.DS_Store

@@ -21,7 +21,7 @@ export async function installDependencies({ clean = true } = {}) {
 }
 
 // Get the project ready before next dev starts.
-// The sync container runs first (as an init container) and always leaves a bundle in .sync/:
+// The sync container runs first (as an init container) and always leaves a bundle in sync/:
 // this project's bundle from S3, or the default Next.js bundle for a new project.
 export async function prepareProject() {
   if (await exists(PROJECT_GIT_DIR)) {
