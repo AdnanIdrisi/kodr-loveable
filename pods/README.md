@@ -74,7 +74,7 @@ watches the file and only ever sees a complete bundle.
 
 ```bash
 # 1. create the default bundle (local only)
-cd backend && npm run bundle:default && cd ..
+node backend/scripts/create-default-bundle.js
 
 # 2. make a test volume and play the sync init container by hand
 mkdir -p ~/kodr-test-volume/.sync
@@ -109,7 +109,7 @@ docker run --rm -p 3000:3000 -p 8357:8357 \
 ## Run in Kubernetes (Docker Desktop)
 
 ```bash
-cd backend && npm run bundle:default && cd ..
+node backend/scripts/create-default-bundle.js
 kubectl create configmap default-bundle --from-file=project.bundle=pods/.dist/default.bundle
 docker build -t kodr-preview:dev ./pods
 kubectl apply -f pods/pod.yml
@@ -122,8 +122,9 @@ a stand-in for the sync init container until it is integrated.
 ## Default bundle (backend)
 
 ```bash
-cd backend
-npm run bundle:default                # → pods/.dist/default.bundle
-S3_BUCKET=<bucket> AWS_REGION=<region> npm run bundle:default -- --upload
+node backend/scripts/create-default-bundle.js            # → pods/.dist/default.bundle
+S3_BUCKET=<bucket> AWS_REGION=<region> node backend/scripts/create-default-bundle.js --upload
 ```
 Uploads to `s3://$S3_BUCKET/defaults/nextjs.bundle` (override with `DEFAULT_BUNDLE_KEY`).
+`--upload` needs the AWS SDK: `npm install --no-save @aws-sdk/client-s3` in `backend/`
+(`--no-save` installs it without changing the faculty's `package.json`).

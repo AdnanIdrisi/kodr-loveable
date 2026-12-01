@@ -2,10 +2,13 @@
 // and (optionally) upload it to S3 as the DEFAULT bundle.
 // The sync init container downloads this bundle for every brand-new project.
 //
-// Usage (from backend/):
-//   npm run bundle:default                 → only create the bundle locally
-//   npm run bundle:default -- --upload     → create it and upload to S3
-//   npm run bundle:default -- --out ./x.bundle
+// Usage (from the repo root):
+//   node backend/scripts/create-default-bundle.js                  → only create the bundle locally
+//   node backend/scripts/create-default-bundle.js --upload         → create it and upload to S3
+//   node backend/scripts/create-default-bundle.js --out ./x.bundle
+//
+// --upload needs the AWS SDK. Install it without editing package.json:
+//   cd backend && npm install --no-save @aws-sdk/client-s3
 //
 // Env for --upload: S3_BUCKET (required), AWS_REGION, DEFAULT_BUNDLE_KEY (default: defaults/nextjs.bundle)
 // AWS credentials come from the normal AWS chain (env vars, ~/.aws, or the pod's IAM role).
@@ -72,7 +75,12 @@ async function upload(file) {
   const key = process.env.DEFAULT_BUNDLE_KEY || "defaults/nextjs.bundle";
   if (!bucket) throw new Error("S3_BUCKET is not set");
 
-  const { S3Client, PutObjectCommand } = await import("@aws-sdk/client-s3");
+  let S3Client, PutObjectCommand;
+  try {
+    ({ S3Client, PutObjectCommand } = await import("@aws-sdk/client-s3"));
+  } catch {
+    throw new Error("AWS SDK not installed — run: cd backend && npm install --no-save @aws-sdk/client-s3");
+  }
   const s3 = new S3Client({ region: process.env.AWS_REGION });
   await s3.send(
     new PutObjectCommand({
