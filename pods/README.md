@@ -28,6 +28,7 @@ When a user builds a website by chatting with the AI, this container:
 11. [How the other parts connect](#11-how-the-other-parts-connect)
 12. [Troubleshooting](#12-troubleshooting)
 13. [Status and limitations](#13-status-and-limitations)
+14. [What has been built (change history)](#14-what-has-been-built-change-history)
 
 ---
 
@@ -179,6 +180,22 @@ backend/scripts/create-default-bundle.js   One-time script that creates the defa
 ## 5. API reference
 
 All endpoints are on port **8357** and use JSON.
+
+### All endpoints at a glance
+
+| Area | Method | Path | What it does | Token? |
+|---|---|---|---|---|
+| Health | `GET` | `/health` | Is the server alive? Phase: preparing / ready / stopping | No |
+| Files | `GET` | `/tree?path=app` | List files (recursive) | Yes |
+| Files | `GET` | `/files?path=app/page.js` | Read one file | Yes |
+| Files | `PUT` | `/files` | Write one or more files (creates folders) | Yes |
+| Files | `DELETE` | `/files` | Delete files or folders | Yes |
+| CLI | `POST` | `/exec` | Run an allowed npm command (install, uninstall, ls, outdated, run lint) | Yes |
+| Versions | `POST` | `/commit` | Save all changes as a version, rebuild the bundle | Yes |
+| Versions | `GET` | `/history?limit=50` | List versions, newest first | Yes |
+| Versions | `POST` | `/restore` | Bring back an earlier version as a new commit | Yes |
+
+A typical AI turn: `GET /tree` → `GET /files` → `PUT /files` (preview updates) → `POST /exec` if a package is needed → `POST /commit` once the request is finished.
 
 ### Authentication (every endpoint except `/health`)
 
@@ -370,7 +387,7 @@ The server **refuses to start** without `PROJECT_ID` and a valid `PREVIEW_TOKEN_
 
 You need **Node.js 22**, **git**, and, for the container options, **Docker Desktop**.
 
-> **Windows users:** run the commands below in **Git Bash** or **WSL**. They use bash syntax. Running `node server.js` directly in PowerShell is not supported (Node's `.cmd` launchers on Windows). Docker and Kubernetes work on Windows exactly as shown.
+> **Windows users:** the commands below use bash syntax (macOS, Linux, **Git Bash** or **WSL**). For PowerShell versions of the Docker and Kubernetes steps, see [Running on Windows](#running-on-windows) at the end of this section.
 
 All commands start from the **repo root** (the folder containing `backend/`, `frontend/` and `pods/`).
 
@@ -431,6 +448,71 @@ kubectl port-forward svc/project-test 3000:3000 8357:8357
 `pod.yml` uses a small **busybox** init container that copies the bundle from the ConfigMap into the `sync` volume. It stands in for the real sync init container until that is integrated.
 
 Clean up: `kubectl delete -f pods/pod.yml && kubectl delete configmap/default-bundle secret/preview-token`
+
+### Running on Windows
+
+Docker Desktop for Windows runs the same Linux containers as on macOS, so **the image, the pod and the API behave exactly the same**. Only the commands you type differ.
+
+| What | Windows | Notes |
+|---|---|---|
+| Default bundle script | ✅ PowerShell | Plain Node + git |
+| Docker (Option B) | ✅ PowerShell | Commands below |
+| Kubernetes by hand (Option C) | ✅ PowerShell | Commands below |
+| `./pods/test-k8s.sh` | ✅ in **Git Bash** or **WSL** | It's a bash script |
+| Server directly with Node (Option A) | ⚠️ **WSL only** | In native Windows, Node starts `next` and `npm` through `.cmd` launchers that need a shell, which this server deliberately never uses (no shell = no command injection). Use WSL, or Docker |
+
+You need **Docker Desktop** (with the WSL 2 backend), **Node.js 22** and **Git for Windows**.
+
+**Docker in PowerShell** (from the repo root):
+```powershell
+node backend\scripts\create-default-bundle.js
+New-Item -ItemType Directory -Force "$HOME\kodr-docker\sync" | Out-Null
+Copy-Item pods\.dist\repo.bundle "$HOME\kodr-docker\sync\"
+
+docker build -t kodr-preview:dev .\pods
+docker run --rm -p 3000:3000 -p 8357:8357 `
+  -v kodr-ws:/workspace `
+  -v "${HOME}\kodr-docker\sync:/sync" `
+  -e AUTH_DISABLED=1 `
+  kodr-preview:dev
+```
+- The backtick `` ` `` continues a line in PowerShell (like `\` in bash).
+- `kodr-ws` is a **Docker volume** (a name, not a folder). On Windows, project files in a Docker volume are much faster than in a shared Windows folder, and `npm ci` runs inside the container anyway. Remove it later with `docker volume rm kodr-ws`.
+
+**Calling the API from PowerShell:** use `Invoke-RestMethod` (or `curl.exe`, not `curl`, which is an alias for a different command in Windows PowerShell 5):
+```powershell
+Invoke-RestMethod http://localhost:8357/health
+Invoke-RestMethod -Method Put http://localhost:8357/files -ContentType application/json `
+  -Body '{"files":[{"path":"app/page.js","content":"export default function P(){return <h1>Hi from Windows</h1>}"}]}'
+Invoke-RestMethod -Method Post http://localhost:8357/commit -ContentType application/json -Body '{"message":"Hi from Windows"}'
+Invoke-RestMethod http://localhost:8357/history
+```
+With auth on, add `-Headers @{ Authorization = "Bearer $token" }`, where the token comes from:
+```powershell
+$env:PREVIEW_TOKEN_SECRET = "<same 32+ character secret as the server>"
+$token = node pods\server\scripts\make-token.js test 1h
+```
+
+**Kubernetes in PowerShell** (Docker Desktop → Settings → Kubernetes → Enable):
+```powershell
+node backend\scripts\create-default-bundle.js
+kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
+$secret = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+kubectl create secret generic preview-token --from-literal=secret=$secret
+docker build -t kodr-preview:dev .\pods
+
+# Only if Docker Desktop's Kubernetes runs in "kind" mode (node name: desktop-control-plane):
+docker save -o kodr-preview.tar kodr-preview:dev
+docker cp kodr-preview.tar desktop-control-plane:/kodr-preview.tar
+docker exec desktop-control-plane ctr -n k8s.io images import /kodr-preview.tar
+
+kubectl apply -f pods/pod.yml
+kubectl get pods -w
+kubectl port-forward svc/project-test 3000:3000 8357:8357
+```
+`docker save` writes to a file here instead of a pipe, because Windows PowerShell 5 pipes treat data as text and would corrupt the image. Check your node name with `kubectl get nodes`.
+
+**Line endings:** Git for Windows can convert files to Windows line endings (CRLF), which breaks bash scripts (`$'\r': command not found`). `pods/.gitattributes` forces `.sh` files to keep Linux line endings, so `test-k8s.sh` works in Git Bash and WSL after cloning.
 
 ---
 
@@ -594,3 +676,31 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 **Known limitations**
 - Every fresh pod runs `npm ci` (20–90 s), because bundles don't contain `node_modules`. A possible later improvement is baking the template's packages into the image.
 - The backend must create the tokens (snippet in the Authentication section) and share `PREVIEW_TOKEN_SECRET` with the pods.
+
+---
+
+## 14. What has been built (change history)
+
+In the order it was built on the `feat/app-container` branch:
+
+| # | Change | Why |
+|---|---|---|
+| 1 | **Next.js starter** in `pods/workspace` (JavaScript, App Router, Tailwind) | The boilerplate every new project starts from |
+| 2 | **Mini server core**: starts `next dev` on 3000, `GET /health` on 8357 | One process that runs and supervises the preview |
+| 3 | **`PUT /files`** with path checks and all-or-nothing batches | Let the AI change code safely |
+| 4 | **Crash handling**: if `next dev` dies, exit so Kubernetes restarts the container | Kubernetes already restarts crashed containers, with backoff |
+| 5 | **Graceful shutdown**: SIGTERM to `next dev` up to 3 times, then SIGKILL, done within 10 s | Clean stop, leaving the sync container time for its last upload |
+| 6 | **Code split** into `server.js` + `routes/` + `lib/` | One job per file, fewer merge conflicts |
+| 7 | **Startup from the bundle**: clone `/sync/repo.bundle`, `npm ci`, start `next dev` | New and existing projects start the same way |
+| 8 | **`POST /commit`, `GET /history`, `POST /restore`** with atomic bundle writes | Version history, and the bundle the sync container uploads |
+| 9 | **Default bundle script** (`backend/scripts/create-default-bundle.js`) | Creates the starter bundle for new projects (no faculty file changed) |
+| 10 | **Dockerfile** (`node:22-slim` + git + tini, non-root) and **`pod.yml`** | Package it as the app container and run it as a pod |
+| 11 | **Bundle moved to its own `sync` volume** at `/sync/repo.bundle` | The sync container only sees the bundle, never the project files |
+| 12 | **Dockerfile permission fix** (`chmod -R a+rX /app`) | Fixed `EACCES` when the non-root user read the code |
+| 13 | **`POST /exec`** (allow-listed npm commands, no shell) | The AI can install the packages its code needs |
+| 14 | **`GET /tree`, `GET /files`, `DELETE /files`** | The AI can see and read the project and remove files, not just write |
+| 15 | **Token auth (JWT, per project) + CORS** on port 8357 | The `fs.` domain makes 8357 public; only the owner's backend may use it |
+| 16 | **S3 upload check + `S3_ENDPOINT`** in the bundle script | Verify uploads; test with MinIO or a local S3 server |
+| 17 | **`test-k8s.sh`**: one-command Kubernetes test, including loading the image into Docker Desktop's "kind" nodes | Repeatable end-to-end test of the real pod. All checks pass |
+| 18 | **This README**, including Windows instructions | So anyone can understand, run and check the work |
+
