@@ -566,6 +566,7 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 | `403 token is for a different project` | Token's `projectId` doesn't match the pod's `PROJECT_ID` | Create the token for this project |
 | Browser: "blocked by CORS policy" | The page's origin isn't in `ALLOWED_ORIGINS` | Add the exact origin (scheme + host + port) |
 | `command not found` for a path command | Wrong folder | Run from the repo root |
+| Pod shows `ErrImageNeverPull` | The cluster can't see your locally built image (Docker Desktop's "kind" Kubernetes keeps its own image store per node) | `./pods/test-k8s.sh` copies the image in automatically. By hand: `docker save kodr-preview:dev \| docker exec -i desktop-control-plane ctr -n k8s.io images import -` |
 
 ---
 
@@ -582,9 +583,9 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 - Auth: no token, wrong secret, expired, missing audience, broken token (all `401`), token for another project (`403`), valid token (`200`); refusing to start without settings; `AUTH_DISABLED=1` dev mode.
 - CORS: allowed origin gets the headers and a `204` preflight; other origins get none and a `403` preflight.
 - Default bundle upload to an S3-compatible server: upload, size check, download, and `git clone` of the downloaded bundle.
+- **The pod in Kubernetes** (Docker Desktop, `./pods/test-k8s.sh`): image loaded into the cluster, bundle seeded into the `sync` volume, pod Ready, `/health`, `401` without a token, `GET /tree` with a token, `PUT /files` changing the live preview, `POST /commit` updating the bundle in the `sync` volume, and `GET /history`. All passed.
 
 **Not yet tested**
-- The pod in a real Kubernetes cluster: run `./pods/test-k8s.sh` (Docker Desktop).
 - Uploading to a real AWS S3 bucket (the same code was tested against a local S3-compatible server).
 
 **Not part of this folder**
