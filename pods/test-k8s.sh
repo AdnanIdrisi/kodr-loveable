@@ -30,6 +30,22 @@ step "Building the image"
 docker build -q -t kodr-preview:dev ./pods >/dev/null
 pass "kodr-preview:dev"
 
+step "Making the image available to the cluster"
+# Docker Desktop's newer "kind" Kubernetes runs each node as its own container with its own
+# image store, so images built with `docker build` are not visible there. Copy the image into
+# every node that is a Docker container. (In the older "kubeadm" mode nodes share Docker's
+# images, so there is nothing to copy.)
+LOADED=false
+for NODE in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+  if docker inspect "$NODE" >/dev/null 2>&1; then
+    docker save kodr-preview:dev | docker exec -i "$NODE" ctr -n k8s.io images import - >/dev/null \
+      || fail "could not load the image into node $NODE"
+    pass "loaded into node $NODE"
+    LOADED=true
+  fi
+done
+$LOADED || pass "nodes share Docker's images (nothing to copy)"
+
 step "Creating ConfigMap (bundle) and Secret (token key)"
 kubectl delete pod project-test --ignore-not-found --wait=true >/dev/null
 kubectl delete configmap default-bundle --ignore-not-found >/dev/null
@@ -44,6 +60,7 @@ kubectl apply -f pods/pod.yml >/dev/null
 echo "  waiting for the pod to be ready (npm ci inside the pod can take 1–2 minutes)..."
 if ! kubectl wait --for=condition=Ready pod/project-test --timeout=300s >/dev/null; then
   kubectl get pod project-test
+  kubectl describe pod project-test | sed -n '/^Events:/,$p' | tail -15
   kubectl logs project-test -c app --tail=30 || true
   fail "pod did not become ready"
 fi
