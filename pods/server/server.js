@@ -10,8 +10,17 @@ import { prepareProject } from "./lib/project.js";
 import { gitRoutes } from "./routes/git.js";
 import { fsRoutes } from "./routes/fs.js";
 import { cliRoutes } from "./routes/cli.js";
+import { cors, requireAuth, checkAuthConfig } from "./lib/auth.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Refuse to start without auth settings (unless AUTH_DISABLED=1 for local development)
+try {
+  checkAuthConfig();
+} catch (err) {
+  console.error(`[mini] ${err.message}`);
+  process.exit(1);
+}
 
 function startNext() {
   const bin = path.join(PROJECT_DIR, "node_modules", ".bin", "next");
@@ -35,12 +44,18 @@ function startNext() {
 }
 
 const app = express();
+app.disable("x-powered-by");
+app.use(cors); // answers browser preflight requests before anything else
 app.use(express.json({ limit: "5mb" }));
 
-// Liveness probe. Answers during preparation too, so a long npm install isn't mistaken for a dead server.
+// Liveness probe — no token needed (Kubernetes calls it). Answers during preparation too,
+// so a long npm install isn't mistaken for a dead server. Reveals nothing about the project.
 app.get("/health", (req, res) => {
   res.json({ ok: true, phase: state.phase, next: state.next ? "running" : "stopped" });
 });
+
+// Everything below needs a valid token for THIS project
+app.use(requireAuth);
 
 app.use(gitRoutes);
 app.use(fsRoutes);
@@ -48,8 +63,9 @@ app.use(cliRoutes);
 
 // Errors thrown in async routes (Express 5 forwards them here)
 app.use((err, req, res, next) => {
-  console.error("[mini] request failed:", err.message);
-  res.status(500).json({ ok: false, error: err.message });
+  const status = err.status || err.statusCode || 500; // e.g. 400 for invalid JSON bodies
+  if (status >= 500) console.error("[mini] request failed:", err.message);
+  res.status(status).json({ ok: false, error: err.message });
 });
 
 // Listen first, then prepare: /health must answer while the bundle is cloned and npm installs.

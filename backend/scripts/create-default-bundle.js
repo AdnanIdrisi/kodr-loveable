@@ -10,7 +10,8 @@
 // --upload needs the AWS SDK. Install it without editing package.json:
 //   cd backend && npm install --no-save @aws-sdk/client-s3
 //
-// Env for --upload: S3_BUCKET (required), AWS_REGION, DEFAULT_BUNDLE_KEY (default: defaults/nextjs.bundle)
+// Env for --upload: S3_BUCKET (required), AWS_REGION, DEFAULT_BUNDLE_KEY (default: defaults/nextjs.bundle),
+//   S3_ENDPOINT (optional: an S3-compatible server such as MinIO, e.g. http://localhost:9000)
 // AWS credentials come from the normal AWS chain (env vars, ~/.aws, or the pod's IAM role).
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -75,22 +76,33 @@ async function upload(file) {
   const key = process.env.DEFAULT_BUNDLE_KEY || "defaults/nextjs.bundle";
   if (!bucket) throw new Error("S3_BUCKET is not set");
 
-  let S3Client, PutObjectCommand;
+  let S3Client, PutObjectCommand, HeadObjectCommand;
   try {
-    ({ S3Client, PutObjectCommand } = await import("@aws-sdk/client-s3"));
+    ({ S3Client, PutObjectCommand, HeadObjectCommand } = await import("@aws-sdk/client-s3"));
   } catch {
     throw new Error("AWS SDK not installed — run: cd backend && npm install --no-save @aws-sdk/client-s3");
   }
-  const s3 = new S3Client({ region: process.env.AWS_REGION });
+  const endpoint = process.env.S3_ENDPOINT; // set for MinIO / local S3; unset for real AWS S3
+  const s3 = new S3Client({
+    region: process.env.AWS_REGION || "us-east-1",
+    ...(endpoint ? { endpoint, forcePathStyle: true } : {}),
+  });
+  const body = await fs.readFile(file);
   await s3.send(
     new PutObjectCommand({
       Bucket: bucket,
       Key: key,
-      Body: await fs.readFile(file),
+      Body: body,
       ContentType: "application/x-git-bundle",
     })
   );
-  console.log(`[bundle] uploaded to s3://${bucket}/${key}`);
+
+  // Check it really arrived, with the right size
+  const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+  if (head.ContentLength !== body.length) {
+    throw new Error(`upload check failed: S3 has ${head.ContentLength} bytes, expected ${body.length}`);
+  }
+  console.log(`[bundle] uploaded to s3://${bucket}/${key} (${body.length} bytes, verified)`);
 }
 
 const args = parseArgs(process.argv.slice(2));

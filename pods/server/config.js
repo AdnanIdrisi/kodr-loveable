@@ -12,3 +12,19 @@ export const BUNDLE = path.join(SYNC_DIR, "repo.bundle");
 
 export const NEXT_PORT = Number(process.env.NEXT_PORT || 3000);
 export const CONTROL_PORT = Number(process.env.CONTROL_PORT || 8357);
+
+// Auth (port 8357 is reachable from outside through <projectId>.fs.example.com).
+// Every request except /health needs:  Authorization: Bearer <JWT>
+// The JWT is signed by the main backend with PREVIEW_TOKEN_SECRET (HS256) and must contain
+// { projectId: <this pod's project>, aud: "kodr-preview" } and an expiry.
+export const PROJECT_ID = process.env.PROJECT_ID || "";
+export const TOKEN_SECRET = process.env.PREVIEW_TOKEN_SECRET || "";
+export const TOKEN_AUDIENCE = "kodr-preview";
+// Only for local development: AUTH_DISABLED=1 turns the token check off.
+export const AUTH_DISABLED = process.env.AUTH_DISABLED === "1";
+// Browser origins allowed to call this server (CORS), comma-separated,
+// e.g. "https://example.com,http://localhost:5173"
+export const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);

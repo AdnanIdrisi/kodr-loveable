@@ -155,16 +155,20 @@ pods/
 │   ├── server.js         Core: prepare project, start/supervise next dev, /health, shutdown
 │   ├── config.js         Paths and ports (read from environment variables)
 │   ├── lib/
+│   │   ├── auth.js       Token check (JWT) and CORS for port 8357
 │   │   ├── git.js        Runs git safely, writes the bundle atomically, one git operation at a time
 │   │   ├── project.js    Startup: clone from the bundle, npm ci
 │   │   └── state.js      Shared state: phase (preparing / ready / stopping), next dev process
-│   └── routes/
-│       ├── git.js        POST /commit, GET /history, POST /restore
-│       ├── cli.js        POST /exec (allow-listed npm commands)
-│       └── fs.js         GET /files, GET /tree, PUT /files, DELETE /files
+│   ├── routes/
+│   │   ├── git.js        POST /commit, GET /history, POST /restore
+│   │   ├── cli.js        POST /exec (allow-listed npm commands)
+│   │   └── fs.js         GET /files, GET /tree, PUT /files, DELETE /files
+│   └── scripts/
+│       └── make-token.js Creates a test token
 ├── Dockerfile            Builds the container image (Node 22 + git + tini)
 ├── .dockerignore         Keeps node_modules, the boilerplate and build output out of the image
 ├── pod.yml               A test Pod + Service for Docker Desktop Kubernetes
+├── test-k8s.sh           One command: build, deploy and test the pod in Kubernetes
 └── README.md             This file
 
 backend/scripts/create-default-bundle.js   One-time script that creates the default bundle
@@ -175,6 +179,39 @@ backend/scripts/create-default-bundle.js   One-time script that creates the defa
 ## 5. API reference
 
 All endpoints are on port **8357** and use JSON.
+
+### Authentication (every endpoint except `/health`)
+
+Port 8357 is reachable from outside through `<projectId>.fs.example.com`, so every request must carry a **token**:
+```
+Authorization: Bearer <token>
+```
+The token is a **JWT** that the main backend signs with a shared secret (`PREVIEW_TOKEN_SECRET`, algorithm HS256). It must contain:
+
+| Claim | Value |
+|---|---|
+| `projectId` | this pod's project (its MongoDB id), must equal the pod's `PROJECT_ID` |
+| `aud` | `"kodr-preview"` |
+| `exp` | an expiry time (e.g. 1 hour) |
+
+How the backend creates one (it already uses `jsonwebtoken`):
+```js
+import jwt from "jsonwebtoken";
+const token = jwt.sign({ projectId }, process.env.PREVIEW_TOKEN_SECRET, {
+  algorithm: "HS256", audience: "kodr-preview", expiresIn: "1h",
+});
+```
+For testing by hand: `PREVIEW_TOKEN_SECRET=<secret> node pods/server/scripts/make-token.js <projectId> 1h`
+
+| Problem | Response |
+|---|---|
+| No token | `401` `missing token` |
+| Wrong secret, expired, wrong audience, broken token | `401` `invalid token: …` |
+| Valid token for a **different** project | `403` `token is for a different project` |
+
+**CORS:** a browser page on another origin (the main app) may call this server only if its origin is listed in `ALLOWED_ORIGINS`. Preflight `OPTIONS` requests from listed origins get `204` with the CORS headers; others get `403`. There is never a `*` wildcard.
+
+All `curl` examples below leave the header out for readability. Add `-H "Authorization: Bearer $TOKEN"`, or run the server with `AUTH_DISABLED=1` for local development.
 
 ### `GET /health`
 Is the server alive, and how far along is it?
@@ -303,6 +340,8 @@ Allowed flags: `-D`, `--save-dev`, `-E`, `--save-exact`, `-S`, `--save`, `--no-a
 - After installing, call `/commit` so the new `package.json` is saved in the version history.
 
 ### Errors
+- `401` / `403` without a valid token for this project (see Authentication).
+- `400` for invalid input, including a body that isn't valid JSON.
 - `503` from every endpoint except `/health` while the project is still being prepared.
 - `500` with `{ "ok": false, "error": "…" }` if something unexpected fails. The server keeps running.
 
@@ -318,6 +357,12 @@ Set with environment variables. The Docker image and `pod.yml` already set them.
 | `SYNC_DIR` | `/sync` | The shared `sync` volume. The bundle is `SYNC_DIR/repo.bundle`. |
 | `NEXT_PORT` | `3000` | Port for `next dev` (the preview). |
 | `CONTROL_PORT` | `8357` | Port for the mini HTTP server. |
+| `PROJECT_ID` | — (**required**) | This pod's project id. Tokens must be for this project. |
+| `PREVIEW_TOKEN_SECRET` | — (**required**, ≥ 32 chars) | Secret shared with the backend to verify tokens. In Kubernetes it comes from a Secret. |
+| `ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed by CORS, e.g. `https://example.com,http://localhost:5173`. |
+| `AUTH_DISABLED` | unset | `1` turns the token check off. **Local development only.** |
+
+The server **refuses to start** without `PROJECT_ID` and a valid `PREVIEW_TOKEN_SECRET`, unless `AUTH_DISABLED=1`. A forgotten setting can never leave the API open by accident.
 
 ---
 
@@ -343,8 +388,9 @@ cp pods/.dist/repo.bundle ~/kodr-test/sync/
 # 3. Install the server's packages and start it
 cd pods/server
 npm install
-WORKSPACE=~/kodr-test/workspace SYNC_DIR=~/kodr-test/sync node server.js
+AUTH_DISABLED=1 WORKSPACE=~/kodr-test/workspace SYNC_DIR=~/kodr-test/sync node server.js
 ```
+`AUTH_DISABLED=1` skips the token check so the walkthrough curls work as written. To test with auth instead, start it with `PROJECT_ID=test PREVIEW_TOKEN_SECRET=<32+ chars>` and create a token with `scripts/make-token.js`.
 Wait for `✓ Ready`, then open **http://localhost:3000**. Stop with **Ctrl+C**.
 
 ### Option B: with Docker (same as the real container)
@@ -358,16 +404,25 @@ docker build -t kodr-preview:dev ./pods
 docker run --rm -p 3000:3000 -p 8357:8357 \
   -v ~/kodr-docker/workspace:/workspace \
   -v ~/kodr-docker/sync:/sync \
+  -e AUTH_DISABLED=1 \
   kodr-preview:dev
 ```
 Use **new, empty folders** for Docker. Don't reuse the Option A folders: their `node_modules` were installed for your OS, and the container runs Linux.
 
 ### Option C: in Kubernetes (Docker Desktop)
 
-Turn on Kubernetes in Docker Desktop (Settings → Kubernetes), then:
+Turn on Kubernetes in Docker Desktop (Settings → Kubernetes), then run **one script** from the repo root:
+```bash
+./pods/test-k8s.sh             # keeps the pod running afterwards
+./pods/test-k8s.sh --cleanup   # removes everything afterwards
+```
+It creates the bundle, builds the image, creates the ConfigMap (bundle) and a Secret (random token key), starts the pod, waits until it's ready, port-forwards 3000 and 8357, and then **checks**: `/health`, that requests without a token get `401`, listing files with a token, writing a file, the preview showing the change, a commit, the bundle in the `sync` volume containing that commit, and the history. Each check prints ✔ or ✘.
+
+By hand, the same steps are:
 ```bash
 node backend/scripts/create-default-bundle.js
 kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
+kubectl create secret generic preview-token --from-literal=secret=$(openssl rand -hex 32)
 docker build -t kodr-preview:dev ./pods
 kubectl apply -f pods/pod.yml
 kubectl get pods -w                                     # wait for READY 1/1
@@ -375,7 +430,7 @@ kubectl port-forward svc/project-test 3000:3000 8357:8357
 ```
 `pod.yml` uses a small **busybox** init container that copies the bundle from the ConfigMap into the `sync` volume. It stands in for the real sync init container until that is integrated.
 
-Clean up: `kubectl delete -f pods/pod.yml && kubectl delete configmap default-bundle`
+Clean up: `kubectl delete -f pods/pod.yml && kubectl delete configmap/default-bundle secret/preview-token`
 
 ---
 
@@ -425,7 +480,15 @@ node backend/scripts/create-default-bundle.js --out ./my.bundle  # custom output
 cd backend && npm install --no-save @aws-sdk/client-s3 && cd ..
 S3_BUCKET=<bucket> AWS_REGION=<region> node backend/scripts/create-default-bundle.js --upload
 ```
-It uploads to `s3://$S3_BUCKET/defaults/nextjs.bundle` (change with `DEFAULT_BUNDLE_KEY`). AWS credentials come from the usual places: env vars, `~/.aws`, or the pod's IAM role.
+It uploads to `s3://$S3_BUCKET/defaults/nextjs.bundle` (change with `DEFAULT_BUNDLE_KEY`), then **checks** that S3 has the object with the right size. AWS credentials come from the usual places: env vars, `~/.aws` (e.g. `AWS_PROFILE=default`), or the pod's IAM role.
+
+**Without AWS (MinIO or any S3-compatible server):** set `S3_ENDPOINT`:
+```bash
+docker run -d -p 9000:9000 -e MINIO_ROOT_USER=minio -e MINIO_ROOT_PASSWORD=minio12345 minio/minio server /data
+# create a bucket "kodr" in the MinIO console (http://localhost:9000) or with any S3 tool, then:
+AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio12345 S3_ENDPOINT=http://localhost:9000 \
+  S3_BUCKET=kodr node backend/scripts/create-default-bundle.js --upload
+```
 
 ---
 
@@ -458,6 +521,15 @@ Kubernetes already restarts crashed containers, with increasing wait times (*Cra
 **Why is git run with `execFile` and not through a shell?**
 Commit messages come from the AI or the user. Through a shell, a message like `x"; rm -rf /` could run as a command. `execFile` passes it as plain text.
 
+**Why a JWT token, and why must it name the project?**
+The `fs.` domain makes port 8357 public. The backend already knows which user owns which project, so it signs a short-lived token for one project. The pod only needs the shared secret to check it: no database call per request. Putting `projectId` in the token means a valid token for project A can't open project B. The expiry limits the damage if a token leaks.
+
+**Why does the server refuse to start without the auth settings?**
+Secure by default. If auth were silently skipped when a variable was missing, one typo in the pod spec would leave every project open. `AUTH_DISABLED=1` must be set on purpose, and it prints a warning.
+
+**Why is `/health` open?**
+Kubernetes's probes call it without a token, and it reveals nothing about the project.
+
 **Why does `/exec` only allow a short list of npm commands?**
 The commands come from the AI. An open "run anything" endpoint would let a bad or confused request delete files, start servers that clash with `next dev`, or download code from anywhere. A fixed list, checked argument by argument and run without a shell, keeps the useful part (installing packages) and blocks the rest. New commands can be added to the list in `routes/cli.js` when needed.
 
@@ -489,6 +561,10 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 | Docker run fails with native-module errors | Reused a folder whose `node_modules` were installed on macOS/Windows | Use new, empty folders for Docker |
 | First page load is slow in Docker on Mac/Windows | The first compile reads thousands of files through the shared folder | Wait (later loads are fast), or use a Docker volume: `-v kodr-ws:/workspace` |
 | `503 project not ready` | Still cloning or running `npm ci` | Wait until `/health` shows `"phase":"ready"` |
+| `PROJECT_ID is not set` on startup | Auth settings missing | Set `PROJECT_ID` and `PREVIEW_TOKEN_SECRET`, or `AUTH_DISABLED=1` locally |
+| `401 missing token` / `invalid token` | No or wrong `Authorization` header, or expired | Create a fresh token with the same secret as the server |
+| `403 token is for a different project` | Token's `projectId` doesn't match the pod's `PROJECT_ID` | Create the token for this project |
+| Browser: "blocked by CORS policy" | The page's origin isn't in `ALLOWED_ORIGINS` | Add the exact origin (scheme + host + port) |
 | `command not found` for a path command | Wrong folder | Run from the repo root |
 
 ---
@@ -503,14 +579,17 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 - The bundle is rebuilt after every commit and restore, and a fresh clone of it has the full history.
 - A new pod restoring from only the bundle, the missing-bundle error, and graceful shutdown.
 - Docker image builds and runs (startup from `/sync/repo.bundle`, `/health`, `/history`).
+- Auth: no token, wrong secret, expired, missing audience, broken token (all `401`), token for another project (`403`), valid token (`200`); refusing to start without settings; `AUTH_DISABLED=1` dev mode.
+- CORS: allowed origin gets the headers and a `204` preflight; other origins get none and a `403` preflight.
+- Default bundle upload to an S3-compatible server: upload, size check, download, and `git clone` of the downloaded bundle.
 
 **Not yet tested**
-- The pod in Kubernetes (`pod.yml`).
-- Uploading the default bundle to S3.
+- The pod in a real Kubernetes cluster: run `./pods/test-k8s.sh` (Docker Desktop).
+- Uploading to a real AWS S3 bucket (the same code was tested against a local S3-compatible server).
 
 **Not part of this folder**
 - The sync container, the router, the agent's file-system/CLI tools (they call this API), and creating pods from the backend on request.
 
 **Known limitations**
 - Every fresh pod runs `npm ci` (20–90 s), because bundles don't contain `node_modules`. A possible later improvement is baking the template's packages into the image.
-- Port 8357 is reachable through `<id>.fs.example.com`, so it still needs authentication (token check) before production use.
+- The backend must create the tokens (snippet in the Authentication section) and share `PREVIEW_TOKEN_SECRET` with the pods.

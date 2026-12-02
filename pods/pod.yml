@@ -1,9 +1,12 @@
 # One preview pod + its Service, for local testing in Docker Desktop's Kubernetes.
 # Real pods are named project-<mongoId>; this test uses project-test.
 #
-# Before applying, put the default bundle into a ConfigMap (stands in for S3):
+# Easiest: run  ./pods/test-k8s.sh  (does all of the below and tests the pod).
+#
+# By hand:
 #   node backend/scripts/create-default-bundle.js
 #   kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
+#   kubectl create secret generic preview-token --from-literal=secret=$(openssl rand -hex 32)
 #   docker build -t kodr-preview:dev ./pods
 #   kubectl apply -f pods/pod.yml
 apiVersion: v1
@@ -63,6 +66,15 @@ spec:
           value: /workspace
         - name: SYNC_DIR
           value: /sync
+        - name: PROJECT_ID               # real pods: the project's MongoDB id
+          value: test
+        - name: PREVIEW_TOKEN_SECRET     # same secret the backend signs tokens with
+          valueFrom:
+            secretKeyRef:
+              name: preview-token
+              key: secret
+        - name: ALLOWED_ORIGINS          # browser origins of the main app (CORS)
+          value: "http://localhost:5173"
       volumeMounts:
         - name: workspace
           mountPath: /workspace
