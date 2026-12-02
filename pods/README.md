@@ -560,7 +560,7 @@ node backend/scripts/create-default-bundle.js                    # → pods/.dis
 node backend/scripts/create-default-bundle.js --out ./my.bundle  # custom output path
 ```
 
-**Uploading it to S3** (as `defaults/nextjs.bundle`) is **not** part of this folder: it's done on the sync side (Adnan), together with the rest of the S3 code. This script only produces the file. Locally, the bundle is used directly: copied into the test `sync` folder (Options A/B) or into a ConfigMap (Option C).
+**Uploading it to S3** (as `templates/nextjs/repo.bundle`, the key the sync container reads for new projects) is **not** part of this folder: S3 is handled on the sync side (Adnan, `pods/sync-container/`). This script only produces the file. Locally, the bundle is used directly: copied into the test `sync` folder (Options A/B) or into a ConfigMap (Option C).
 
 ---
 
@@ -614,26 +614,16 @@ Two commits running together would fight over git's lock file. A small queue run
 
 | Part (owner) | What it needs from this container |
 |---|---|
-| **Sync container** (teammate) | Mount the volume named **`sync`** at **`/sync`**. Init: put this project's bundle (or the default one) at **`/sync/repo.bundle`**. Main: upload `/sync/repo.bundle` whenever it changes; ignore `*.tmp` files. |
+| **Sync container** (Adnan, `pods/sync-container/`) | Mounts the volume **`sync`** at **`/sync`**. Init (`node src/hydrate.js`): puts this project's bundle, or the template for a new project, at **`/sync/repo.bundle`**. Main (`node src/uploader.js`): uploads `/sync/repo.bundle` to S3 whenever it changes. This server rebuilds that file after `POST /api/git/commit` and `POST /api/git/restore`. |
 | **Router** (teammate) | Pod and Service are named **`project-<mongoId>`**. `<id>.preview.…` goes to port **3000**, `<id>.fs.…` to port **8357**. Preview traffic needs WebSocket support (hot reload). |
 | **Agent tools** (another student) | The tools only call this API: file tools use **`GET /api/fs/tree`**, **`GET /api/fs/files`**, **`PUT /api/fs/files`**, **`DELETE /api/fs/files`**; the CLI tool uses **`POST /api/cli/exec`**. All endpoints live in this mini server. |
 | **Backend / AI agent** | Calls `PUT /api/fs/files` and `POST /api/cli/exec` while working, then `POST /api/git/commit` once per finished request. Uses `/api/git/history` and `/api/git/restore` for version history. |
 
-### S3 layout (agree with the sync container)
+### S3 and the sync container
 
-| S3 key | What it is | Written by | Read by |
-|---|---|---|---|
-| `defaults/nextjs.bundle` | The **boilerplate**: starting point for every new project | Sync side (Adnan): uploads the file made by `backend/scripts/create-default-bundle.js`, once (or when the starter changes) | Sync init container, for **new** projects |
-| `projects/<projectId>/repo.bundle` | One project's full history | Sync main container, after every commit | Sync init container, for **existing** projects |
+Everything to do with S3 lives in the **sync container** (Adnan's part, `pods/sync-container/`, PR #4): downloading the bundle at pod start, setting up new projects from the template, and uploading `/sync/repo.bundle` after every commit or restore. See its README for the S3 keys and settings. This container has **no S3 code and no AWS credentials**.
 
-The sync init container decides per pod:
-1. `projects/<projectId>/repo.bundle` exists → **existing project** → download it.
-2. Otherwise → **new project** → download `defaults/nextjs.bundle`.
-3. Either way, save it as `/sync/repo.bundle`. The mini server doesn't need to know which one it got.
-
-**Rule:** uploads always go to `projects/<projectId>/repo.bundle`, **never** to `defaults/nextjs.bundle`. Otherwise every new project would start with someone else's code.
-
-`pods/workspace` in this repo is only the **source** of the boilerplate bundle. Pods never use it directly; it isn't even in the Docker image.
+The only thing this folder provides for S3 is the **template bundle**: `backend/scripts/create-default-bundle.js` creates it from `pods/workspace`, and it is uploaded to the key the sync container reads for new projects (`templates/nextjs/repo.bundle`).
 
 Kubernetes **Service names must start with a letter**, and MongoDB ids start with a digit, so names are `project-<mongoId>`, not `<mongoId>-service`.
 

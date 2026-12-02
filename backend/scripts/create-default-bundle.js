@@ -1,6 +1,7 @@
 // One-time script: pack the Next.js boilerplate (pods/workspace) into a git bundle.
 // This bundle is the DEFAULT bundle: the starting point for every brand-new project.
-// Uploading it to S3 (defaults/nextjs.bundle) is done by the sync side (Adnan).
+// Uploading it to S3 (templates/nextjs/repo.bundle, the key the sync container reads
+// for new projects) is done on the sync side (Adnan, pods/sync-container).
 //
 // Usage (from the repo root):
 //   node backend/scripts/create-default-bundle.js                  → pods/.dist/repo.bundle
