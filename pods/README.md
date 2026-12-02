@@ -23,7 +23,7 @@ When a user builds a website by chatting with the AI, this container:
 6. [Configuration](#6-configuration)
 7. [Run it yourself](#7-run-it-yourself)
 8. [Try the features (walkthrough)](#8-try-the-features-walkthrough)
-9. [The default bundle](#9-the-default-bundle)
+9. [The template bundle](#9-the-template-bundle)
 10. [Design decisions (why it works this way)](#10-design-decisions-why-it-works-this-way)
 11. [How the other parts connect](#11-how-the-other-parts-connect)
 12. [Troubleshooting](#12-troubleshooting)
@@ -86,7 +86,7 @@ Pod: project-<mongoId>
 | **`next dev`** | Next.js's development server. It shows the website and **hot reloads**: when a file changes, the page updates without a refresh. |
 | **Git repo** | The user's project folder is a git repository, so every saved change is a *commit* (a version) that we can go back to. |
 | **Git bundle** | The **entire** git repo (all files, all versions) packed into **one file**: `repo.bundle`. Easy to upload and download. `git clone repo.bundle` rebuilds the full project with its history. |
-| **Default bundle** | A bundle containing only the empty Next.js starter. Every new project starts from it. |
+| **Template bundle** | A bundle containing only the Next.js boilerplate. Every new project starts from it. It is created and stored in S3 by the sync side. |
 | **Sync container** | A teammate's container. Before our container starts, it downloads the bundle from S3 into `/sync`. While the pod runs, it uploads the bundle back to S3 whenever it changes. |
 | **Init container** | A container that runs to completion **before** the main containers start. The sync container's download step runs this way, so the bundle is always ready when our server starts. |
 
@@ -97,7 +97,7 @@ Pod: project-<mongoId>
 ### 3.1 A project is opened (pod starts)
 
 1. **Sync init container** downloads this project's bundle from S3 into `/sync/repo.bundle`.
-   For a brand-new project there is no saved bundle, so it downloads the **default bundle** instead.
+   For a brand-new project there is no saved bundle, so it uses the **template bundle** (the Next.js boilerplate) instead.
 2. **Our server starts** and immediately listens on port 8357, so the health check answers while setup is still running.
 3. **Restore the project:**
    - If `/workspace/project/.git` already exists, the container was just restarted. Keep it as is.
@@ -151,7 +151,6 @@ One commit = one finished user request, not one per file, so the history reads l
 
 ```
 pods/
-├── workspace/            The Next.js starter app (boilerplate). Source of the default bundle.
 ├── server/               The mini HTTP server (Node.js + Express 5, JavaScript ES modules)
 │   ├── server.js         Core: prepare project, start/supervise next dev, /health, shutdown
 │   ├── config.js         Paths and ports (read from environment variables)
@@ -167,12 +166,11 @@ pods/
 │   └── scripts/
 │       └── make-token.js Creates a test token
 ├── Dockerfile            Builds the container image (Node 22 + git + tini)
-├── .dockerignore         Keeps node_modules, the boilerplate and build output out of the image
+├── .dockerignore         Keeps node_modules and build output out of the image
 ├── pod.yml               A test Pod + Service for Docker Desktop Kubernetes
 ├── test-k8s.sh           One command: build, deploy and test the pod in Kubernetes
 └── README.md             This file
 
-backend/scripts/create-default-bundle.js   One-time script that creates the default bundle
 ```
 
 ---
@@ -396,8 +394,7 @@ All commands start from the **repo root** (the folder containing `backend/`, `fr
 ### Option A: directly with Node (fastest for development)
 
 ```bash
-# 1. Create the default bundle → pods/.dist/repo.bundle
-node backend/scripts/create-default-bundle.js
+# 1. Get the template bundle (section 9) → pods/.dist/repo.bundle
 
 # 2. Make two test folders standing in for the two volumes,
 #    and put the bundle where the sync init container would
@@ -415,7 +412,7 @@ Wait for `✓ Ready`, then open **http://localhost:3000**. Stop with **Ctrl+C**.
 ### Option B: with Docker (same as the real container)
 
 ```bash
-node backend/scripts/create-default-bundle.js
+# template bundle at pods/.dist/repo.bundle (section 9)
 mkdir -p ~/kodr-docker/workspace ~/kodr-docker/sync
 cp pods/.dist/repo.bundle ~/kodr-docker/sync/
 
@@ -435,11 +432,11 @@ Turn on Kubernetes in Docker Desktop (Settings → Kubernetes), then run **one s
 ./pods/test-k8s.sh             # keeps the pod running afterwards
 ./pods/test-k8s.sh --cleanup   # removes everything afterwards
 ```
-It creates the bundle, builds the image, creates the ConfigMap (bundle) and a Secret (random token key), starts the pod, waits until it's ready, port-forwards 3000 and 8357, and then **checks**: `/health`, that requests without a token get `401`, listing files with a token, writing a file, the preview showing the change, a commit, the bundle in the `sync` volume containing that commit, and the history. Each check prints ✔ or ✘.
+It checks the template bundle (`pods/.dist/repo.bundle`, or set `BUNDLE=<path>`), builds the image, creates the ConfigMap (bundle) and a Secret (random token key), starts the pod, waits until it's ready, port-forwards 3000 and 8357, and then **checks**: `/health`, that requests without a token get `401`, listing files with a token, writing a file, the preview showing the change, a commit, the bundle in the `sync` volume containing that commit, and the history. Each check prints ✔ or ✘.
 
 By hand, the same steps are:
 ```bash
-node backend/scripts/create-default-bundle.js
+# template bundle at pods/.dist/repo.bundle (section 9)
 kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
 kubectl create secret generic preview-token --from-literal=secret=$(openssl rand -hex 32)
 docker build -t kodr-preview:dev ./pods
@@ -457,7 +454,6 @@ Docker Desktop for Windows runs the same Linux containers as on macOS, so **the 
 
 | What | Windows | Notes |
 |---|---|---|
-| Default bundle script | ✅ PowerShell | Plain Node + git |
 | Docker (Option B) | ✅ PowerShell | Commands below |
 | Kubernetes by hand (Option C) | ✅ PowerShell | Commands below |
 | `./pods/test-k8s.sh` | ✅ in **Git Bash** or **WSL** | It's a bash script |
@@ -467,7 +463,7 @@ You need **Docker Desktop** (with the WSL 2 backend), **Node.js 22** and **Git f
 
 **Docker in PowerShell** (from the repo root):
 ```powershell
-node backend\scripts\create-default-bundle.js
+# template bundle at pods\.dist\repo.bundle (section 9)
 New-Item -ItemType Directory -Force "$HOME\kodr-docker\sync" | Out-Null
 Copy-Item pods\.dist\repo.bundle "$HOME\kodr-docker\sync\"
 
@@ -497,7 +493,7 @@ $token = node pods\server\scripts\make-token.js test 1h
 
 **Kubernetes in PowerShell** (Docker Desktop → Settings → Kubernetes → Enable):
 ```powershell
-node backend\scripts\create-default-bundle.js
+# template bundle at pods\.dist\repo.bundle (section 9)
 kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
 $secret = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
 kubectl create secret generic preview-token --from-literal=secret=$secret
@@ -547,20 +543,17 @@ After step 5 the button is red again, and the history has a new "Restore to …"
 
 ---
 
-## 9. The default bundle
+## 9. The template bundle
 
-`backend/scripts/create-default-bundle.js` is run **once** (or whenever the starter app changes):
+Every new project starts from the **template bundle**: the Next.js boilerplate packed into one git bundle. The **sync side (Adnan, `pods/sync-container/`)** owns it: the boilerplate, the script that builds the bundle, and storing it in S3 at `templates/nextjs/repo.bundle`. For a new project, the sync init container copies it and places it at `/sync/repo.bundle`, and this server clones it like any other bundle.
 
-1. Copies the boilerplate from `pods/workspace` (without `node_modules`, `.next`, `.git`).
-2. Makes it a git repo with one commit: *"Initial Next.js boilerplate"*.
-3. Packs it into `pods/.dist/repo.bundle` and checks the bundle is valid.
-
+**For local testing** (Options A, B and C), put a copy at `pods/.dist/repo.bundle` (ignored by git):
 ```bash
-node backend/scripts/create-default-bundle.js                    # → pods/.dist/repo.bundle
-node backend/scripts/create-default-bundle.js --out ./my.bundle  # custom output path
+mkdir -p pods/.dist
+aws s3 cp s3://<bucket>/templates/nextjs/repo.bundle pods/.dist/repo.bundle   # or get the file from the sync side
+git bundle verify pods/.dist/repo.bundle                                       # check it's valid
 ```
-
-**Uploading it to S3** (as `templates/nextjs/repo.bundle`, the key the sync container reads for new projects) is **not** part of this folder: S3 is handled on the sync side (Adnan, `pods/sync-container/`). This script only produces the file. Locally, the bundle is used directly: copied into the test `sync` folder (Options A/B) or into a ConfigMap (Option C).
+Any valid git bundle of a Next.js app works for testing.
 
 ---
 
@@ -623,7 +616,7 @@ Two commits running together would fight over git's lock file. A small queue run
 
 Everything to do with S3 lives in the **sync container** (Adnan's part, `pods/sync-container/`, PR #4): downloading the bundle at pod start, setting up new projects from the template, and uploading `/sync/repo.bundle` after every commit or restore. See its README for the S3 keys and settings. This container has **no S3 code and no AWS credentials**.
 
-The only thing this folder provides for S3 is the **template bundle**: `backend/scripts/create-default-bundle.js` creates it from `pods/workspace`, and it is uploaded to the key the sync container reads for new projects (`templates/nextjs/repo.bundle`).
+The template bundle for new projects (`templates/nextjs/repo.bundle`) is also created and stored by the sync side.
 
 Kubernetes **Service names must start with a letter**, and MongoDB ids start with a digit, so names are `project-<mongoId>`, not `<mongoId>-service`.
 
@@ -634,7 +627,7 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 | Problem | Cause | Fix |
 |---|---|---|
 | `EADDRINUSE: address already in use :3000` | Another program (often an old `npm run dev`) uses port 3000 | `lsof -i :3000`, then `kill <PID>` of the `LISTEN` line |
-| `no bundle at …/repo.bundle` | Nothing in the sync folder | Create the default bundle and copy it there (section 7) |
+| `no bundle at …/repo.bundle` | Nothing in the sync folder | Get the template bundle (section 9) and copy it there |
 | `EACCES: permission denied, open '/app/server.js'` | Old image built before the permissions fix | `git pull`, then `docker build` again |
 | Docker run fails with native-module errors | Reused a folder whose `node_modules` were installed on macOS/Windows | Use new, empty folders for Docker |
 | First page load is slow in Docker on Mac/Windows | The first compile reads thousands of files through the shared folder | Wait (later loads are fast), or use a Docker volume: `-v kodr-ws:/workspace` |
@@ -651,7 +644,7 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 ## 13. Status and limitations
 
 **Tested**
-- Startup from the default bundle; the preview loads.
+- Startup from the template bundle; the preview loads.
 - Commit, history and restore, including edge cases (unknown version, invalid id, unsaved edits).
 - File endpoints: list, read, write and delete, including rejected paths (`../`, `.git`, `node_modules`), folders, missing files, and all-or-nothing batches.
 - `/api/cli/exec`: `npm install` / `uninstall` / `ls` / `run lint`, a failing install (exit code returned), and every rejected case (other programs, `run dev`, shell characters, git/path packages, unknown flags).
@@ -678,7 +671,7 @@ In the order it was built on the `feat/app-container` branch:
 
 | # | Change | Why |
 |---|---|---|
-| 1 | **Next.js starter** in `pods/workspace` (JavaScript, App Router, Tailwind) | The boilerplate every new project starts from |
+| 1 | **Next.js starter** in `pods/workspace` (later moved to the sync side) | The boilerplate every new project starts from |
 | 2 | **Mini server core**: starts `next dev` on 3000, `GET /health` on 8357 | One process that runs and supervises the preview |
 | 3 | **`PUT /api/fs/files`** with path checks and all-or-nothing batches | Let the AI change code safely |
 | 4 | **Crash handling**: if `next dev` dies, exit so Kubernetes restarts the container | Kubernetes already restarts crashed containers, with backoff |
@@ -686,7 +679,7 @@ In the order it was built on the `feat/app-container` branch:
 | 6 | **Code split** into `server.js` + `routes/` + `lib/` | One job per file, fewer merge conflicts |
 | 7 | **Startup from the bundle**: clone `/sync/repo.bundle`, `npm ci`, start `next dev` | New and existing projects start the same way |
 | 8 | **`POST /api/git/commit`, `GET /api/git/history`, `POST /api/git/restore`** with atomic bundle writes | Version history, and the bundle the sync container uploads |
-| 9 | **Default bundle script** (`backend/scripts/create-default-bundle.js`) | Creates the starter bundle file for new projects (no faculty file changed). Uploading it to S3 is on the sync side |
+| 9 | **Default bundle script** (later moved to the sync side) | Created the template bundle for new projects |
 | 10 | **Dockerfile** (`node:22-slim` + git + tini, non-root) and **`pod.yml`** | Package it as the app container and run it as a pod |
 | 11 | **Bundle moved to its own `sync` volume** at `/sync/repo.bundle` | The sync container only sees the bundle, never the project files |
 | 12 | **Dockerfile permission fix** (`chmod -R a+rX /app`) | Fixed `EACCES` when the non-root user read the code |
@@ -695,4 +688,4 @@ In the order it was built on the `feat/app-container` branch:
 | 15 | **Token auth (JWT, per project) + CORS** on port 8357 | The `fs.` domain makes 8357 public; only the owner's backend may use it |
 | 16 | **`test-k8s.sh`**: one-command Kubernetes test, including loading the image into Docker Desktop's "kind" nodes | Repeatable end-to-end test of the real pod. All checks pass |
 | 17 | **This README**, including Windows instructions | So anyone can understand, run and check the work |
-
+| 17 | **Boilerplate and template bundle script handed over to the sync side** (Adnan) | The sync container owns the template end to end; this folder only consumes `/sync/repo.bundle` |

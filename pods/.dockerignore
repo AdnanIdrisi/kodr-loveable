@@ -1,5 +1,4 @@
-# Only server/ goes into the image. The Next.js boilerplate is delivered as a bundle, not baked in.
-workspace
+# Only server/ goes into the image.
 .dist
 **/node_modules
 **/.next

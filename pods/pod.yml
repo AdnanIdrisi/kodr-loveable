@@ -4,7 +4,7 @@
 # Easiest: run  ./pods/test-k8s.sh  (does all of the below and tests the pod).
 #
 # By hand:
-#   node backend/scripts/create-default-bundle.js
+#   (put the template bundle from the sync side at pods/.dist/repo.bundle)
 #   kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
 #   kubectl create secret generic preview-token --from-literal=secret=$(openssl rand -hex 32)
 #   docker build -t kodr-preview:dev ./pods
@@ -28,13 +28,13 @@ spec:
       emptyDir: {}           # and in the sync containers (init + main).
     - name: workspace        # app container only: the cloned Next.js project
       emptyDir: {}           # (survives container restarts; no npm ci again)
-    - name: default-bundle   # TEST ONLY: the default bundle from a ConfigMap
+    - name: default-bundle   # TEST ONLY: the template bundle from a ConfigMap
       configMap:
         name: default-bundle
 
   initContainers:
     # TEST ONLY — stands in for the sync container's init script.
-    # Copies the default bundle into the sync volume if there isn't one yet.
+    # Copies the template bundle into the sync volume if there isn't one yet.
     # In the real pod this is the sync teammate's init container, which downloads
     # this project's bundle (or the default one) from S3 into the sync volume.
     - name: seed-bundle

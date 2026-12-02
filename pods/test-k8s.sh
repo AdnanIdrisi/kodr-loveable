@@ -22,9 +22,13 @@ command -v docker  >/dev/null || fail "docker not found"
 kubectl cluster-info >/dev/null 2>&1 || fail "no Kubernetes cluster reachable (Docker Desktop → Settings → Kubernetes → Enable)"
 pass "kubectl context: $(kubectl config current-context)"
 
-step "Creating the default bundle"
-node backend/scripts/create-default-bundle.js
-pass "pods/.dist/repo.bundle"
+step "Checking the template bundle"
+# The template bundle (Next.js boilerplate) comes from the sync side (Adnan).
+# Put it at pods/.dist/repo.bundle, or point BUNDLE at it.
+BUNDLE="${BUNDLE:-pods/.dist/repo.bundle}"
+[[ -f "$BUNDLE" ]] || fail "no template bundle at $BUNDLE (get it from the sync side, e.g. aws s3 cp s3://<bucket>/templates/nextjs/repo.bundle pods/.dist/repo.bundle)"
+git bundle verify "$BUNDLE" >/dev/null 2>&1 || fail "$BUNDLE is not a valid git bundle"
+pass "$BUNDLE"
 
 step "Building the image"
 docker build -q -t kodr-preview:dev ./pods >/dev/null
@@ -49,7 +53,7 @@ $LOADED || pass "nodes share Docker's images (nothing to copy)"
 step "Creating ConfigMap (bundle) and Secret (token key)"
 kubectl delete pod project-test --ignore-not-found --wait=true >/dev/null
 kubectl delete configmap default-bundle --ignore-not-found >/dev/null
-kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle >/dev/null
+kubectl create configmap default-bundle --from-file=repo.bundle="$BUNDLE" >/dev/null
 SECRET=$(openssl rand -hex 32)
 kubectl delete secret preview-token --ignore-not-found >/dev/null
 kubectl create secret generic preview-token --from-literal=secret="$SECRET" >/dev/null
@@ -92,7 +96,7 @@ curl -sf "${AUTH[@]}" "${JSON[@]}" -X POST localhost:8357/api/git/commit -d '{"m
 kubectl exec project-test -c app -- git clone -q /sync/repo.bundle /tmp/check >/dev/null 2>&1 \
   && kubectl exec project-test -c app -- git -C /tmp/check log --oneline -1 | grep -q "Hello from the pod" \
   && pass "bundle in the sync volume has the new commit" || fail "bundle not updated"
-curl -sf "${AUTH[@]}" localhost:8357/api/git/history | grep -q "Initial Next.js boilerplate" && pass "GET /api/git/history" || fail "history"
+curl -sf "${AUTH[@]}" localhost:8357/api/git/history | grep -q "Hello from the pod" && pass "GET /api/git/history" || fail "history"
 
 step "Done"
 if $CLEANUP; then
