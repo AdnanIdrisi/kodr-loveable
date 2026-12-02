@@ -629,6 +629,22 @@ Two commits running together would fight over git's lock file. A small queue run
 | **Agent tools** (another student) | The tools only call this API: file tools use **`GET /tree`**, **`GET /files`**, **`PUT /files`**, **`DELETE /files`**; the CLI tool uses **`POST /exec`**. All endpoints live in this mini server. |
 | **Backend / AI agent** | Calls `PUT /files` and `POST /exec` while working, then `POST /commit` once per finished request. Uses `/history` and `/restore` for version history. |
 
+### S3 layout (agree with the sync container)
+
+| S3 key | What it is | Written by | Read by |
+|---|---|---|---|
+| `defaults/nextjs.bundle` | The **boilerplate**: starting point for every new project | `backend/scripts/create-default-bundle.js`, once (or when the starter changes) | Sync init container, for **new** projects |
+| `projects/<projectId>/repo.bundle` | One project's full history | Sync main container, after every commit | Sync init container, for **existing** projects |
+
+The sync init container decides per pod:
+1. `projects/<projectId>/repo.bundle` exists → **existing project** → download it.
+2. Otherwise → **new project** → download `defaults/nextjs.bundle`.
+3. Either way, save it as `/sync/repo.bundle`. The mini server doesn't need to know which one it got.
+
+**Rule:** uploads always go to `projects/<projectId>/repo.bundle`, **never** to `defaults/nextjs.bundle`. Otherwise every new project would start with someone else's code.
+
+`pods/workspace` in this repo is only the **source** of the boilerplate bundle. Pods never use it directly; it isn't even in the Docker image.
+
 Kubernetes **Service names must start with a letter**, and MongoDB ids start with a digit, so names are `project-<mongoId>`, not `<mongoId>-service`.
 
 ---
