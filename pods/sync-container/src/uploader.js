@@ -31,6 +31,7 @@ export function createUploader({ config, s3Service }) {
 
     syncing = true;
     activeSyncPromise = (async () => {
+      let uploaded = false;
       try {
         do {
           pendingResync = false;
@@ -42,12 +43,15 @@ export function createUploader({ config, s3Service }) {
 
           await s3Service.uploadBundle(config.bundlePath, config.projectBundleKey);
           lastUploadedMtimeMs = currentMtimeMs;
+          uploaded = true;
           console.log(
             `[sync] uploaded ${config.bundlePath} -> s3://${config.s3Bucket}/${config.projectBundleKey}`,
           );
         } while (pendingResync);
+        return { ok: true, uploaded };
       } catch (error) {
         console.error("[sync] upload failed:", error);
+        return { ok: false, error };
       } finally {
         syncing = false;
         activeSyncPromise = null;
@@ -96,7 +100,10 @@ export function createUploader({ config, s3Service }) {
       await activeSyncPromise;
     }
 
-    await syncIfChanged();
+    const result = await syncIfChanged();
+    if (!result.ok) {
+      throw result.error;
+    }
   }
 
   return {

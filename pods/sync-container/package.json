@@ -7,6 +7,7 @@
   "scripts": {
     "hydrate": "node src/hydrate.js",
     "start": "node src/uploader.js",
+    "upload-default": "node src/upload-default-bundle.js",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {

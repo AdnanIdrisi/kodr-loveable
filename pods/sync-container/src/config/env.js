@@ -14,8 +14,10 @@ function parsePositiveInt(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-export function loadConfig() {
-  const projectId = requireEnv("PROJECT_ID");
+export function loadConfig({ requireProjectId = true } = {}) {
+  const projectId = requireProjectId
+    ? requireEnv("PROJECT_ID")
+    : process.env.PROJECT_ID?.trim() || "";
   const s3Bucket = requireEnv("S3_BUCKET");
   const awsRegion = requireEnv("AWS_REGION");
 
@@ -24,7 +26,8 @@ export function loadConfig() {
   const defaultTemplateKey =
     process.env.DEFAULT_TEMPLATE_KEY?.trim() || "templates/nextjs/repo.bundle";
   const projectBundleKey =
-    process.env.PROJECT_BUNDLE_KEY?.trim() || `projects/${projectId}/${bundleFilename}`;
+    process.env.PROJECT_BUNDLE_KEY?.trim() ||
+    (projectId ? `projects/${projectId}/${bundleFilename}` : "");
 
   return {
     projectId,

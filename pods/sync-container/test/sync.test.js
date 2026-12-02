@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { hydrateProject } from "../src/hydrate.js";
+import { uploadDefaultBundle } from "../src/upload-default-bundle.js";
 import { createUploader } from "../src/uploader.js";
 
 function makeConfig(syncDir) {
@@ -115,6 +116,91 @@ test("uploader skips baseline bundle on boot and uploads when repo.bundle update
     assert.equal(uploads[0].content, "updated-bundle");
   } finally {
     await uploader.stop();
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("uploadDefaultBundle skips upload when template already exists in S3", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "kodr-def-skip-"));
+  const localBundle = path.join(tempDir, "repo.bundle");
+  await fs.writeFile(localBundle, "default-bundle");
+  const config = makeConfig(tempDir);
+
+  let uploadCalled = false;
+  const s3Service = {
+    async bundleExists() {
+      return true;
+    },
+    async uploadBundle() {
+      uploadCalled = true;
+    },
+  };
+
+  try {
+    const result = await uploadDefaultBundle({ config, s3Service, filePath: localBundle });
+    assert.equal(result.uploaded, false);
+    assert.equal(result.reason, "already_exists");
+    assert.equal(uploadCalled, false);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("uploadDefaultBundle uploads when template is missing in S3 (and when force=true)", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "kodr-def-up-"));
+  const localBundle = path.join(tempDir, "repo.bundle");
+  await fs.writeFile(localBundle, "default-bundle");
+  const config = makeConfig(tempDir);
+
+  const uploads = [];
+  const s3Service = {
+    async bundleExists() {
+      return uploads.length > 0;
+    },
+    async uploadBundle(src, key) {
+      uploads.push({ src, key });
+    },
+  };
+
+  try {
+    const first = await uploadDefaultBundle({ config, s3Service, filePath: localBundle });
+    assert.equal(first.uploaded, true);
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].key, config.defaultTemplateKey);
+
+    const forced = await uploadDefaultBundle({
+      config,
+      s3Service,
+      filePath: localBundle,
+      force: true,
+    });
+    assert.equal(forced.uploaded, true);
+    assert.equal(uploads.length, 2);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("uploader.stop throws when final sync upload fails", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "kodr-uploader-fail-"));
+  const config = makeConfig(tempDir);
+  await fs.writeFile(config.bundlePath, "initial-bundle");
+
+  const s3Service = {
+    async uploadBundle() {
+      throw new Error("s3 unavailable");
+    },
+  };
+
+  const uploader = createUploader({ config, s3Service });
+
+  try {
+    await uploader.start();
+    await new Promise((r) => setTimeout(r, 25));
+    await fs.writeFile(config.bundlePath, "unsaved-bundle");
+
+    await assert.rejects(() => uploader.stop(), /s3 unavailable/);
+  } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
