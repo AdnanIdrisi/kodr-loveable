@@ -54,12 +54,20 @@ app.get("/health", (req, res) => {
   res.json({ ok: true, phase: state.phase, next: state.next ? "running" : "stopped" });
 });
 
-// Everything below needs a valid token for THIS project
-app.use(requireAuth);
+// API routes, each group under its own prefix. Everything under /api needs a valid
+// token for THIS project.
+//   /api/git/*  commit, history, restore
+//   /api/fs/*   tree, read, write, delete files
+//   /api/cli/*  run allow-listed commands
+app.use("/api", requireAuth);
+app.use("/api/git", gitRoutes);
+app.use("/api/fs", fsRoutes);
+app.use("/api/cli", cliRoutes);
 
-app.use(gitRoutes);
-app.use(fsRoutes);
-app.use(cliRoutes);
+// Unknown paths → JSON 404 (instead of Express's HTML page)
+app.use((req, res) => {
+  res.status(404).json({ ok: false, error: `not found: ${req.method} ${req.path}` });
+});
 
 // Errors thrown in async routes (Express 5 forwards them here)
 app.use((err, req, res, next) => {

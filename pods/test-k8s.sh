@@ -80,19 +80,19 @@ AUTH=(-H "Authorization: Bearer $TOKEN")
 JSON=(-H "Content-Type: application/json")
 
 curl -sf localhost:8357/health | grep -q '"phase":"ready"' && pass "/health ready" || fail "/health"
-[[ $(curl -s -o /dev/null -w '%{http_code}' localhost:8357/tree) == 401 ]] && pass "no token → 401" || fail "auth not enforced"
-curl -sf "${AUTH[@]}" localhost:8357/tree | grep -q 'app/page.js' && pass "GET /tree with token" || fail "/tree"
-curl -sf "${AUTH[@]}" "${JSON[@]}" -X PUT localhost:8357/files \
+[[ $(curl -s -o /dev/null -w '%{http_code}' localhost:8357/api/fs/tree) == 401 ]] && pass "no token → 401" || fail "auth not enforced"
+curl -sf "${AUTH[@]}" localhost:8357/api/fs/tree | grep -q 'app/page.js' && pass "GET /api/fs/tree with token" || fail "/api/fs/tree"
+curl -sf "${AUTH[@]}" "${JSON[@]}" -X PUT localhost:8357/api/fs/files \
   -d '{"files":[{"path":"app/page.js","content":"export default function P(){return <h1>Hello from the pod</h1>}"}]}' >/dev/null \
-  && pass "PUT /files" || fail "PUT /files"
+  && pass "PUT /api/fs/files" || fail "PUT /api/fs/files"
 sleep 3
 curl -s localhost:3000/ | grep -q "Hello from the pod" && pass "preview shows the change" || fail "preview did not update"
-curl -sf "${AUTH[@]}" "${JSON[@]}" -X POST localhost:8357/commit -d '{"message":"Hello from the pod"}' | grep -q '"committed":true' \
-  && pass "POST /commit" || fail "commit"
+curl -sf "${AUTH[@]}" "${JSON[@]}" -X POST localhost:8357/api/git/commit -d '{"message":"Hello from the pod"}' | grep -q '"committed":true' \
+  && pass "POST /api/git/commit" || fail "commit"
 kubectl exec project-test -c app -- git clone -q /sync/repo.bundle /tmp/check >/dev/null 2>&1 \
   && kubectl exec project-test -c app -- git -C /tmp/check log --oneline -1 | grep -q "Hello from the pod" \
   && pass "bundle in the sync volume has the new commit" || fail "bundle not updated"
-curl -sf "${AUTH[@]}" localhost:8357/history | grep -q "Initial Next.js boilerplate" && pass "GET /history" || fail "history"
+curl -sf "${AUTH[@]}" localhost:8357/api/git/history | grep -q "Initial Next.js boilerplate" && pass "GET /api/git/history" || fail "history"
 
 step "Done"
 if $CLEANUP; then

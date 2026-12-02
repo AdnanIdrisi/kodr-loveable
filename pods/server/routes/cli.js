@@ -85,7 +85,7 @@ function run(command, args, timeoutMs) {
   });
 }
 
-// POST /exec { command: "npm", args: ["install", "axios"], timeoutMs?: 120000 }
+// POST /api/cli/exec { command: "npm", args: ["install", "axios"], timeoutMs?: 120000 }
 cliRoutes.post("/exec", async (req, res) => {
   if (state.phase !== "ready") {
     return res.status(503).json({ ok: false, error: `project not ready (${state.phase})` });

@@ -16,7 +16,7 @@ gitRoutes.use((req, res, next) => {
   next();
 });
 
-// POST /commit { message } → commit all changes, then rebuild the bundle
+// POST /api/git/commit { message } → commit all changes, then rebuild the bundle
 gitRoutes.post("/commit", async (req, res) => {
   const message = req.body?.message;
   if (typeof message !== "string" || !message.trim()) {
@@ -32,7 +32,7 @@ gitRoutes.post("/commit", async (req, res) => {
   res.json({ ok: true, ...result });
 });
 
-// GET /history?limit=50 → newest first
+// GET /api/git/history?limit=50 → newest first
 gitRoutes.get("/history", async (req, res) => {
   const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 500);
   const out = await git("log", `-n${limit}`, "--format=%H%x1f%h%x1f%s%x1f%aI%x1e");
@@ -47,7 +47,7 @@ gitRoutes.get("/history", async (req, res) => {
   res.json({ ok: true, commits });
 });
 
-// POST /restore { commit } → make the files exactly like that commit, saved as a NEW commit.
+// POST /api/git/restore { commit } → make the files exactly like that commit, saved as a NEW commit.
 // History is never rewritten: v1 → v2 → v3 → "Restore to v2". The user can always go forward again.
 gitRoutes.post("/restore", async (req, res) => {
   const commit = req.body?.commit;

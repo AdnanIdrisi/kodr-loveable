@@ -39,7 +39,7 @@ fsRoutes.use(["/files", "/tree"], (req, res, next) => {
   next();
 });
 
-// GET /files?path=app/page.js → read one file
+// GET /api/fs/files?path=app/page.js → read one file
 fsRoutes.get("/files", async (req, res) => {
   let abs;
   try {
@@ -49,14 +49,14 @@ fsRoutes.get("/files", async (req, res) => {
   }
   const stat = await fs.stat(abs).catch(() => null);
   if (!stat) return res.status(404).json({ ok: false, error: `not found: ${req.query.path}` });
-  if (stat.isDirectory()) return res.status(400).json({ ok: false, error: `is a directory: ${req.query.path} (use GET /tree)` });
+  if (stat.isDirectory()) return res.status(400).json({ ok: false, error: `is a directory: ${req.query.path} (use GET /api/fs/tree)` });
   if (stat.size > MAX_READ_BYTES) return res.status(413).json({ ok: false, error: `file too large (${stat.size} bytes, max ${MAX_READ_BYTES})` });
 
   const content = await fs.readFile(abs, "utf8");
   res.json({ ok: true, path: toRel(abs), size: stat.size, content });
 });
 
-// GET /tree?path=app → list files (recursively), skipping node_modules / .next / .git
+// GET /api/fs/tree?path=app → list files (recursively), skipping node_modules / .next / .git
 fsRoutes.get("/tree", async (req, res) => {
   let root = PROJECT_DIR;
   if (req.query.path) {
@@ -86,7 +86,7 @@ fsRoutes.get("/tree", async (req, res) => {
   res.json({ ok: true, files, truncated });
 });
 
-// PUT /files { files: [{ path: "app/page.js", content: "..." }] } → write files
+// PUT /api/fs/files { files: [{ path: "app/page.js", content: "..." }] } → write files
 fsRoutes.put("/files", async (req, res) => {
   const files = req.body?.files;
   if (!Array.isArray(files) || files.length === 0) {
@@ -112,7 +112,7 @@ fsRoutes.put("/files", async (req, res) => {
   res.json({ ok: true, written: targets.map(([abs]) => toRel(abs)) });
 });
 
-// DELETE /files { paths: ["app/old/page.js", "app/old"] } → delete files or folders
+// DELETE /api/fs/files { paths: ["app/old/page.js", "app/old"] } → delete files or folders
 fsRoutes.delete("/files", async (req, res) => {
   const paths = req.body?.paths;
   if (!Array.isArray(paths) || paths.length === 0) {

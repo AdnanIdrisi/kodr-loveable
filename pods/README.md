@@ -109,20 +109,20 @@ If there is no bundle at all, the server prints a clear error and exits. Kuberne
 
 ### 3.2 The AI changes the website
 
-1. The AI agent sends the new file contents (`PUT /files`).
+1. The AI agent sends the new file contents (`PUT /api/fs/files`).
 2. The files are written into `/workspace/project`.
 3. `next dev` notices the change and **hot reloads**. The user sees the update in about a second, with no refresh.
 
 ### 3.2b The AI needs a new package
 
 1. The AI writes code that uses, say, `axios`.
-2. Its CLI tool calls `POST /exec` with `{ "command": "npm", "args": ["install", "axios"] }`.
+2. Its CLI tool calls `POST /api/cli/exec` with `{ "command": "npm", "args": ["install", "axios"] }`.
 3. The server checks the command is allowed and runs it in the project folder. `package.json` and `node_modules` are updated, and `next dev` picks the package up.
 4. The result (exit code and output) goes back to the AI, so it can react to errors.
 
 ### 3.3 A change is finished → save a version
 
-1. The backend calls `POST /commit` with a message, e.g. `"Add login page"`.
+1. The backend calls `POST /api/git/commit` with a message, e.g. `"Add login page"`.
 2. The server runs `git add -A` and `git commit`. That's a new version.
 3. The server **rebuilds `/sync/repo.bundle`**.
 4. The sync container sees the new bundle and uploads it to S3. The work is now safe even if the pod disappears.
@@ -131,8 +131,8 @@ One commit = one finished user request, not one per file, so the history reads l
 
 ### 3.4 The user wants an older version back
 
-1. `GET /history` lists all versions, newest first.
-2. `POST /restore` with a version's id makes every file exactly like that version.
+1. `GET /api/git/history` lists all versions, newest first.
+2. `POST /api/git/restore` with a version's id makes every file exactly like that version.
 3. The restore is saved as a **new commit**: `v1 → v2 → v3 → "Restore to v2"`. Nothing is deleted, so the user can change their mind again.
 4. Unsaved edits are auto-committed first, so nothing is lost. The bundle is rebuilt, and if that version used different packages, they are reinstalled.
 
@@ -161,9 +161,9 @@ pods/
 │   │   ├── project.js    Startup: clone from the bundle, npm ci
 │   │   └── state.js      Shared state: phase (preparing / ready / stopping), next dev process
 │   ├── routes/
-│   │   ├── git.js        POST /commit, GET /history, POST /restore
-│   │   ├── cli.js        POST /exec (allow-listed npm commands)
-│   │   └── fs.js         GET /files, GET /tree, PUT /files, DELETE /files
+│   │   ├── git.js        POST /api/git/commit, GET /api/git/history, POST /api/git/restore
+│   │   ├── cli.js        POST /api/cli/exec (allow-listed npm commands)
+│   │   └── fs.js         GET /api/fs/files, GET /api/fs/tree, PUT /api/fs/files, DELETE /api/fs/files
 │   └── scripts/
 │       └── make-token.js Creates a test token
 ├── Dockerfile            Builds the container image (Node 22 + git + tini)
@@ -183,19 +183,21 @@ All endpoints are on port **8357** and use JSON.
 
 ### All endpoints at a glance
 
+Endpoints are grouped under prefixes: **`/api/git`** (versions), **`/api/fs`** (files) and **`/api/cli`** (commands). `/health` stays at the root because Kubernetes probes call it without a token. Unknown paths return a JSON `404`.
+
 | Area | Method | Path | What it does | Token? |
 |---|---|---|---|---|
 | Health | `GET` | `/health` | Is the server alive? Phase: preparing / ready / stopping | No |
-| Files | `GET` | `/tree?path=app` | List files (recursive) | Yes |
-| Files | `GET` | `/files?path=app/page.js` | Read one file | Yes |
-| Files | `PUT` | `/files` | Write one or more files (creates folders) | Yes |
-| Files | `DELETE` | `/files` | Delete files or folders | Yes |
-| CLI | `POST` | `/exec` | Run an allowed npm command (install, uninstall, ls, outdated, run lint) | Yes |
-| Versions | `POST` | `/commit` | Save all changes as a version, rebuild the bundle | Yes |
-| Versions | `GET` | `/history?limit=50` | List versions, newest first | Yes |
-| Versions | `POST` | `/restore` | Bring back an earlier version as a new commit | Yes |
+| Files | `GET` | `/api/fs/tree?path=app` | List files (recursive) | Yes |
+| Files | `GET` | `/api/fs/files?path=app/page.js` | Read one file | Yes |
+| Files | `PUT` | `/api/fs/files` | Write one or more files (creates folders) | Yes |
+| Files | `DELETE` | `/api/fs/files` | Delete files or folders | Yes |
+| CLI | `POST` | `/api/cli/exec` | Run an allowed npm command (install, uninstall, ls, outdated, run lint) | Yes |
+| Versions | `POST` | `/api/git/commit` | Save all changes as a version, rebuild the bundle | Yes |
+| Versions | `GET` | `/api/git/history?limit=50` | List versions, newest first | Yes |
+| Versions | `POST` | `/api/git/restore` | Bring back an earlier version as a new commit | Yes |
 
-A typical AI turn: `GET /tree` → `GET /files` → `PUT /files` (preview updates) → `POST /exec` if a package is needed → `POST /commit` once the request is finished.
+A typical AI turn: `GET /api/fs/tree` → `GET /api/fs/files` → `PUT /api/fs/files` (preview updates) → `POST /api/cli/exec` if a package is needed → `POST /api/git/commit` once the request is finished.
 
 ### Authentication (every endpoint except `/health`)
 
@@ -240,10 +242,10 @@ Is the server alive, and how far along is it?
 
 Kubernetes calls this to check the container is alive. It answers during setup too.
 
-### `POST /commit`
+### `POST /api/git/commit`
 Save all current changes as a new version, then rebuild the bundle.
 ```bash
-curl -X POST localhost:8357/commit -H "Content-Type: application/json" \
+curl -X POST localhost:8357/api/git/commit -H "Content-Type: application/json" \
   -d '{"message":"Add login page"}'
 ```
 ```json
@@ -251,7 +253,7 @@ curl -X POST localhost:8357/commit -H "Content-Type: application/json" \
 ```
 If nothing changed: `{ "ok": true, "committed": false }`.
 
-### `GET /history?limit=50`
+### `GET /api/git/history?limit=50`
 List versions, newest first (default 50, max 500).
 ```json
 { "ok": true, "commits": [
@@ -261,10 +263,10 @@ List versions, newest first (default 50, max 500).
 ]}
 ```
 
-### `POST /restore`
+### `POST /api/git/restore`
 Bring back an earlier version, saved as a new commit.
 ```bash
-curl -X POST localhost:8357/restore -H "Content-Type: application/json" \
+curl -X POST localhost:8357/api/git/restore -H "Content-Type: application/json" \
   -d '{"commit":"7cda373"}'
 ```
 ```json
@@ -277,29 +279,29 @@ curl -X POST localhost:8357/restore -H "Content-Type: application/json" \
 
 All paths are **relative to the project root** (`app/page.js`, not `/workspace/project/app/page.js`). Paths that leave the project (`../`) or point into `node_modules/`, `.next/` or `.git/` are rejected with `400`.
 
-#### `GET /tree?path=app`
+#### `GET /api/fs/tree?path=app`
 List files (recursively). `path` is optional; without it, the whole project is listed. `node_modules`, `.next` and `.git` are skipped. At most 2,000 entries (`truncated: true` if cut).
 ```bash
-curl "localhost:8357/tree?path=app"
+curl "localhost:8357/api/fs/tree?path=app"
 ```
 ```json
 { "ok": true, "files": ["app/favicon.ico", "app/globals.css", "app/layout.js", "app/page.js"], "truncated": false }
 ```
 
-#### `GET /files?path=app/page.js`
+#### `GET /api/fs/files?path=app/page.js`
 Read one file (UTF-8, max 1 MB).
 ```bash
-curl "localhost:8357/files?path=app/layout.js"
+curl "localhost:8357/api/fs/files?path=app/layout.js"
 ```
 ```json
 { "ok": true, "path": "app/layout.js", "size": 624, "content": "import { Geist } ..." }
 ```
-`404` if it doesn't exist, `400` if it's a folder (use `/tree`), `413` if larger than 1 MB.
+`404` if it doesn't exist, `400` if it's a folder (use `/api/fs/tree`), `413` if larger than 1 MB.
 
-#### `PUT /files`
+#### `PUT /api/fs/files`
 Write one or more files into the project.
 ```bash
-curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
+curl -X PUT localhost:8357/api/fs/files -H "Content-Type: application/json" \
   -d '{"files":[{"path":"app/page.js","content":"export default function P(){return <h1>Hi</h1>}"}]}'
 ```
 ```json
@@ -307,10 +309,10 @@ curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
 ```
 Folders are created as needed (`app/about/page.js` creates `app/about/`). **All-or-nothing:** if any file in the batch is invalid, nothing is written.
 
-#### `DELETE /files`
+#### `DELETE /api/fs/files`
 Delete files or whole folders.
 ```bash
-curl -X DELETE localhost:8357/files -H "Content-Type: application/json" \
+curl -X DELETE localhost:8357/api/fs/files -H "Content-Type: application/json" \
   -d '{"paths":["app/about","app/old.js"]}'
 ```
 ```json
@@ -318,10 +320,10 @@ curl -X DELETE localhost:8357/files -H "Content-Type: application/json" \
 ```
 All paths are checked first; if any is invalid, nothing is deleted. Paths that don't exist are listed in `notFound` (not an error).
 
-### `POST /exec` (CLI)
+### `POST /api/cli/exec` (CLI)
 Run an allow-listed command in the project folder (`/workspace/project`).
 ```bash
-curl -X POST localhost:8357/exec -H "Content-Type: application/json" \
+curl -X POST localhost:8357/api/cli/exec -H "Content-Type: application/json" \
   -d '{"command":"npm","args":["install","axios"]}'
 ```
 ```json
@@ -354,7 +356,7 @@ Allowed flags: `-D`, `--save-dev`, `-E`, `--save-exact`, `-S`, `--save`, `--no-a
 - `ok` is `true` only if the command exited with code 0 and didn't time out. A failing command still returns HTTP 200 with `ok: false`, its `exitCode` and `stderr`, so the AI can read the error.
 - `stdout` / `stderr` keep the last 20,000 characters.
 - Commands run **one at a time**, together with git operations, so `npm install` never changes `package.json` in the middle of a commit.
-- After installing, call `/commit` so the new `package.json` is saved in the version history.
+- After installing, call `/api/git/commit` so the new `package.json` is saved in the version history.
 
 ### Errors
 - `401` / `403` without a valid token for this project (see Authentication).
@@ -482,10 +484,10 @@ docker run --rm -p 3000:3000 -p 8357:8357 `
 **Calling the API from PowerShell:** use `Invoke-RestMethod` (or `curl.exe`, not `curl`, which is an alias for a different command in Windows PowerShell 5):
 ```powershell
 Invoke-RestMethod http://localhost:8357/health
-Invoke-RestMethod -Method Put http://localhost:8357/files -ContentType application/json `
+Invoke-RestMethod -Method Put http://localhost:8357/api/fs/files -ContentType application/json `
   -Body '{"files":[{"path":"app/page.js","content":"export default function P(){return <h1>Hi from Windows</h1>}"}]}'
-Invoke-RestMethod -Method Post http://localhost:8357/commit -ContentType application/json -Body '{"message":"Hi from Windows"}'
-Invoke-RestMethod http://localhost:8357/history
+Invoke-RestMethod -Method Post http://localhost:8357/api/git/commit -ContentType application/json -Body '{"message":"Hi from Windows"}'
+Invoke-RestMethod http://localhost:8357/api/git/history
 ```
 With auth on, add `-Headers @{ Authorization = "Bearer $token" }`, where the token comes from:
 ```powershell
@@ -522,22 +524,22 @@ With the server running (any option above), open http://localhost:3000, and in a
 
 ```bash
 # 1. Change the page: the browser updates by itself
-curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
+curl -X PUT localhost:8357/api/fs/files -H "Content-Type: application/json" \
   -d '{"files":[{"path":"app/page.js","content":"export default function P(){return <button className=\"bg-red-500 p-4 text-white\">Login</button>}"}]}'
 
 # 2. Save it as a version (the bundle is rebuilt)
-curl -X POST localhost:8357/commit -H "Content-Type: application/json" -d '{"message":"Red login button"}'
+curl -X POST localhost:8357/api/git/commit -H "Content-Type: application/json" -d '{"message":"Red login button"}'
 
 # 3. Make it green and save again
-curl -X PUT localhost:8357/files -H "Content-Type: application/json" \
+curl -X PUT localhost:8357/api/fs/files -H "Content-Type: application/json" \
   -d '{"files":[{"path":"app/page.js","content":"export default function P(){return <button className=\"bg-green-500 p-4 text-white\">Login</button>}"}]}'
-curl -X POST localhost:8357/commit -H "Content-Type: application/json" -d '{"message":"Green login button"}'
+curl -X POST localhost:8357/api/git/commit -H "Content-Type: application/json" -d '{"message":"Green login button"}'
 
 # 4. See the history
-curl localhost:8357/history
+curl localhost:8357/api/git/history
 
 # 5. Go back to the red version (use its "short" id from step 4)
-curl -X POST localhost:8357/restore -H "Content-Type: application/json" -d '{"commit":"<red short id>"}'
+curl -X POST localhost:8357/api/git/restore -H "Content-Type: application/json" -d '{"commit":"<red short id>"}'
 ```
 After step 5 the button is red again, and the history has a new "Restore to …" commit on top.
 
@@ -612,7 +614,7 @@ Secure by default. If auth were silently skipped when a variable was missing, on
 **Why is `/health` open?**
 Kubernetes's probes call it without a token, and it reveals nothing about the project.
 
-**Why does `/exec` only allow a short list of npm commands?**
+**Why does `/api/cli/exec` only allow a short list of npm commands?**
 The commands come from the AI. An open "run anything" endpoint would let a bad or confused request delete files, start servers that clash with `next dev`, or download code from anywhere. A fixed list, checked argument by argument and run without a shell, keeps the useful part (installing packages) and blocks the rest. New commands can be added to the list in `routes/cli.js` when needed.
 
 **Why one git operation at a time?**
@@ -626,8 +628,8 @@ Two commits running together would fight over git's lock file. A small queue run
 |---|---|
 | **Sync container** (teammate) | Mount the volume named **`sync`** at **`/sync`**. Init: put this project's bundle (or the default one) at **`/sync/repo.bundle`**. Main: upload `/sync/repo.bundle` whenever it changes; ignore `*.tmp` files. |
 | **Router** (teammate) | Pod and Service are named **`project-<mongoId>`**. `<id>.preview.…` goes to port **3000**, `<id>.fs.…` to port **8357**. Preview traffic needs WebSocket support (hot reload). |
-| **Agent tools** (another student) | The tools only call this API: file tools use **`GET /tree`**, **`GET /files`**, **`PUT /files`**, **`DELETE /files`**; the CLI tool uses **`POST /exec`**. All endpoints live in this mini server. |
-| **Backend / AI agent** | Calls `PUT /files` and `POST /exec` while working, then `POST /commit` once per finished request. Uses `/history` and `/restore` for version history. |
+| **Agent tools** (another student) | The tools only call this API: file tools use **`GET /api/fs/tree`**, **`GET /api/fs/files`**, **`PUT /api/fs/files`**, **`DELETE /api/fs/files`**; the CLI tool uses **`POST /api/cli/exec`**. All endpoints live in this mini server. |
+| **Backend / AI agent** | Calls `PUT /api/fs/files` and `POST /api/cli/exec` while working, then `POST /api/git/commit` once per finished request. Uses `/api/git/history` and `/api/git/restore` for version history. |
 
 ### S3 layout (agree with the sync container)
 
@@ -674,14 +676,14 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 - Startup from the default bundle; the preview loads.
 - Commit, history and restore, including edge cases (unknown version, invalid id, unsaved edits).
 - File endpoints: list, read, write and delete, including rejected paths (`../`, `.git`, `node_modules`), folders, missing files, and all-or-nothing batches.
-- `/exec`: `npm install` / `uninstall` / `ls` / `run lint`, a failing install (exit code returned), and every rejected case (other programs, `run dev`, shell characters, git/path packages, unknown flags).
+- `/api/cli/exec`: `npm install` / `uninstall` / `ls` / `run lint`, a failing install (exit code returned), and every rejected case (other programs, `run dev`, shell characters, git/path packages, unknown flags).
 - The bundle is rebuilt after every commit and restore, and a fresh clone of it has the full history.
 - A new pod restoring from only the bundle, the missing-bundle error, and graceful shutdown.
-- Docker image builds and runs (startup from `/sync/repo.bundle`, `/health`, `/history`).
+- Docker image builds and runs (startup from `/sync/repo.bundle`, `/health`, `/api/git/history`).
 - Auth: no token, wrong secret, expired, missing audience, broken token (all `401`), token for another project (`403`), valid token (`200`); refusing to start without settings; `AUTH_DISABLED=1` dev mode.
 - CORS: allowed origin gets the headers and a `204` preflight; other origins get none and a `403` preflight.
 - Default bundle upload to an S3-compatible server: upload, size check, download, and `git clone` of the downloaded bundle.
-- **The pod in Kubernetes** (Docker Desktop, `./pods/test-k8s.sh`): image loaded into the cluster, bundle seeded into the `sync` volume, pod Ready, `/health`, `401` without a token, `GET /tree` with a token, `PUT /files` changing the live preview, `POST /commit` updating the bundle in the `sync` volume, and `GET /history`. All passed.
+- **The pod in Kubernetes** (Docker Desktop, `./pods/test-k8s.sh`): image loaded into the cluster, bundle seeded into the `sync` volume, pod Ready, `/health`, `401` without a token, `GET /api/fs/tree` with a token, `PUT /api/fs/files` changing the live preview, `POST /api/git/commit` updating the bundle in the `sync` volume, and `GET /api/git/history`. All passed.
 
 **Not yet tested**
 - Uploading to a real AWS S3 bucket (the same code was tested against a local S3-compatible server).
@@ -703,18 +705,18 @@ In the order it was built on the `feat/app-container` branch:
 |---|---|---|
 | 1 | **Next.js starter** in `pods/workspace` (JavaScript, App Router, Tailwind) | The boilerplate every new project starts from |
 | 2 | **Mini server core**: starts `next dev` on 3000, `GET /health` on 8357 | One process that runs and supervises the preview |
-| 3 | **`PUT /files`** with path checks and all-or-nothing batches | Let the AI change code safely |
+| 3 | **`PUT /api/fs/files`** with path checks and all-or-nothing batches | Let the AI change code safely |
 | 4 | **Crash handling**: if `next dev` dies, exit so Kubernetes restarts the container | Kubernetes already restarts crashed containers, with backoff |
 | 5 | **Graceful shutdown**: SIGTERM to `next dev` up to 3 times, then SIGKILL, done within 10 s | Clean stop, leaving the sync container time for its last upload |
 | 6 | **Code split** into `server.js` + `routes/` + `lib/` | One job per file, fewer merge conflicts |
 | 7 | **Startup from the bundle**: clone `/sync/repo.bundle`, `npm ci`, start `next dev` | New and existing projects start the same way |
-| 8 | **`POST /commit`, `GET /history`, `POST /restore`** with atomic bundle writes | Version history, and the bundle the sync container uploads |
+| 8 | **`POST /api/git/commit`, `GET /api/git/history`, `POST /api/git/restore`** with atomic bundle writes | Version history, and the bundle the sync container uploads |
 | 9 | **Default bundle script** (`backend/scripts/create-default-bundle.js`) | Creates the starter bundle for new projects (no faculty file changed) |
 | 10 | **Dockerfile** (`node:22-slim` + git + tini, non-root) and **`pod.yml`** | Package it as the app container and run it as a pod |
 | 11 | **Bundle moved to its own `sync` volume** at `/sync/repo.bundle` | The sync container only sees the bundle, never the project files |
 | 12 | **Dockerfile permission fix** (`chmod -R a+rX /app`) | Fixed `EACCES` when the non-root user read the code |
-| 13 | **`POST /exec`** (allow-listed npm commands, no shell) | The AI can install the packages its code needs |
-| 14 | **`GET /tree`, `GET /files`, `DELETE /files`** | The AI can see and read the project and remove files, not just write |
+| 13 | **`POST /api/cli/exec`** (allow-listed npm commands, no shell) | The AI can install the packages its code needs |
+| 14 | **`GET /api/fs/tree`, `GET /api/fs/files`, `DELETE /api/fs/files`** | The AI can see and read the project and remove files, not just write |
 | 15 | **Token auth (JWT, per project) + CORS** on port 8357 | The `fs.` domain makes 8357 public; only the owner's backend may use it |
 | 16 | **S3 upload check + `S3_ENDPOINT`** in the bundle script | Verify uploads; test with MinIO or a local S3 server |
 | 17 | **`test-k8s.sh`**: one-command Kubernetes test, including loading the image into Docker Desktop's "kind" nodes | Repeatable end-to-end test of the real pod. All checks pass |
