@@ -554,25 +554,13 @@ After step 5 the button is red again, and the history has a new "Restore to …"
 1. Copies the boilerplate from `pods/workspace` (without `node_modules`, `.next`, `.git`).
 2. Makes it a git repo with one commit: *"Initial Next.js boilerplate"*.
 3. Packs it into `pods/.dist/repo.bundle` and checks the bundle is valid.
-4. With `--upload`, uploads it to S3 so the sync init container can download it for new projects.
 
 ```bash
-node backend/scripts/create-default-bundle.js                    # create locally
+node backend/scripts/create-default-bundle.js                    # → pods/.dist/repo.bundle
 node backend/scripts/create-default-bundle.js --out ./my.bundle  # custom output path
-
-# upload to S3 (needs the AWS SDK; --no-save keeps backend/package.json unchanged)
-cd backend && npm install --no-save @aws-sdk/client-s3 && cd ..
-S3_BUCKET=<bucket> AWS_REGION=<region> node backend/scripts/create-default-bundle.js --upload
 ```
-It uploads to `s3://$S3_BUCKET/defaults/nextjs.bundle` (change with `DEFAULT_BUNDLE_KEY`), then **checks** that S3 has the object with the right size. AWS credentials come from the usual places: env vars, `~/.aws` (e.g. `AWS_PROFILE=default`), or the pod's IAM role.
 
-**Without AWS (MinIO or any S3-compatible server):** set `S3_ENDPOINT`:
-```bash
-docker run -d -p 9000:9000 -e MINIO_ROOT_USER=minio -e MINIO_ROOT_PASSWORD=minio12345 minio/minio server /data
-# create a bucket "kodr" in the MinIO console (http://localhost:9000) or with any S3 tool, then:
-AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio12345 S3_ENDPOINT=http://localhost:9000 \
-  S3_BUCKET=kodr node backend/scripts/create-default-bundle.js --upload
-```
+**Uploading it to S3** (as `defaults/nextjs.bundle`) is **not** part of this folder: it's done on the sync side (Adnan), together with the rest of the S3 code. This script only produces the file. Locally, the bundle is used directly: copied into the test `sync` folder (Options A/B) or into a ConfigMap (Option C).
 
 ---
 
@@ -635,7 +623,7 @@ Two commits running together would fight over git's lock file. A small queue run
 
 | S3 key | What it is | Written by | Read by |
 |---|---|---|---|
-| `defaults/nextjs.bundle` | The **boilerplate**: starting point for every new project | `backend/scripts/create-default-bundle.js`, once (or when the starter changes) | Sync init container, for **new** projects |
+| `defaults/nextjs.bundle` | The **boilerplate**: starting point for every new project | Sync side (Adnan): uploads the file made by `backend/scripts/create-default-bundle.js`, once (or when the starter changes) | Sync init container, for **new** projects |
 | `projects/<projectId>/repo.bundle` | One project's full history | Sync main container, after every commit | Sync init container, for **existing** projects |
 
 The sync init container decides per pod:
@@ -682,14 +670,11 @@ Kubernetes **Service names must start with a letter**, and MongoDB ids start wit
 - Docker image builds and runs (startup from `/sync/repo.bundle`, `/health`, `/api/git/history`).
 - Auth: no token, wrong secret, expired, missing audience, broken token (all `401`), token for another project (`403`), valid token (`200`); refusing to start without settings; `AUTH_DISABLED=1` dev mode.
 - CORS: allowed origin gets the headers and a `204` preflight; other origins get none and a `403` preflight.
-- Default bundle upload to an S3-compatible server: upload, size check, download, and `git clone` of the downloaded bundle.
 - **The pod in Kubernetes** (Docker Desktop, `./pods/test-k8s.sh`): image loaded into the cluster, bundle seeded into the `sync` volume, pod Ready, `/health`, `401` without a token, `GET /api/fs/tree` with a token, `PUT /api/fs/files` changing the live preview, `POST /api/git/commit` updating the bundle in the `sync` volume, and `GET /api/git/history`. All passed.
 
-**Not yet tested**
-- Uploading to a real AWS S3 bucket (the same code was tested against a local S3-compatible server).
 
 **Not part of this folder**
-- The sync container, the router, the agent's file-system/CLI tools (they call this API), and creating pods from the backend on request.
+- The sync container and all S3 code (Adnan), the router, the agent's file-system/CLI tools (they call this API), and creating pods from the backend on request.
 
 **Known limitations**
 - Every fresh pod runs `npm ci` (20–90 s), because bundles don't contain `node_modules`. A possible later improvement is baking the template's packages into the image.
@@ -711,14 +696,13 @@ In the order it was built on the `feat/app-container` branch:
 | 6 | **Code split** into `server.js` + `routes/` + `lib/` | One job per file, fewer merge conflicts |
 | 7 | **Startup from the bundle**: clone `/sync/repo.bundle`, `npm ci`, start `next dev` | New and existing projects start the same way |
 | 8 | **`POST /api/git/commit`, `GET /api/git/history`, `POST /api/git/restore`** with atomic bundle writes | Version history, and the bundle the sync container uploads |
-| 9 | **Default bundle script** (`backend/scripts/create-default-bundle.js`) | Creates the starter bundle for new projects (no faculty file changed) |
+| 9 | **Default bundle script** (`backend/scripts/create-default-bundle.js`) | Creates the starter bundle file for new projects (no faculty file changed). Uploading it to S3 is on the sync side |
 | 10 | **Dockerfile** (`node:22-slim` + git + tini, non-root) and **`pod.yml`** | Package it as the app container and run it as a pod |
 | 11 | **Bundle moved to its own `sync` volume** at `/sync/repo.bundle` | The sync container only sees the bundle, never the project files |
 | 12 | **Dockerfile permission fix** (`chmod -R a+rX /app`) | Fixed `EACCES` when the non-root user read the code |
 | 13 | **`POST /api/cli/exec`** (allow-listed npm commands, no shell) | The AI can install the packages its code needs |
 | 14 | **`GET /api/fs/tree`, `GET /api/fs/files`, `DELETE /api/fs/files`** | The AI can see and read the project and remove files, not just write |
 | 15 | **Token auth (JWT, per project) + CORS** on port 8357 | The `fs.` domain makes 8357 public; only the owner's backend may use it |
-| 16 | **S3 upload check + `S3_ENDPOINT`** in the bundle script | Verify uploads; test with MinIO or a local S3 server |
-| 17 | **`test-k8s.sh`**: one-command Kubernetes test, including loading the image into Docker Desktop's "kind" nodes | Repeatable end-to-end test of the real pod. All checks pass |
-| 18 | **This README**, including Windows instructions | So anyone can understand, run and check the work |
+| 16 | **`test-k8s.sh`**: one-command Kubernetes test, including loading the image into Docker Desktop's "kind" nodes | Repeatable end-to-end test of the real pod. All checks pass |
+| 17 | **This README**, including Windows instructions | So anyone can understand, run and check the work |
 
