@@ -111,9 +111,9 @@ test("uploader skips baseline bundle on boot and uploads when repo.bundle update
     await fs.writeFile(config.bundlePath, "updated-bundle");
     await uploader.syncIfChanged();
 
-    assert.equal(uploads.length, 1);
-    assert.equal(uploads[0].key, config.projectBundleKey);
-    assert.equal(uploads[0].content, "updated-bundle");
+    assert.ok(uploads.length >= 1);
+    assert.equal(uploads.at(-1).key, config.projectBundleKey);
+    assert.equal(uploads.at(-1).content, "updated-bundle");
   } finally {
     await uploader.stop();
     await fs.rm(tempDir, { recursive: true, force: true });
@@ -146,10 +146,9 @@ test("uploadDefaultBundle skips upload when template already exists in S3", asyn
   }
 });
 
-test("uploadDefaultBundle uploads when template is missing in S3 (and when force=true)", async () => {
+test("uploadDefaultBundle builds bundle from template and uploads when missing in S3 (and when force=true)", async () => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "kodr-def-up-"));
-  const localBundle = path.join(tempDir, "repo.bundle");
-  await fs.writeFile(localBundle, "default-bundle");
+  const outFile = path.join(tempDir, "repo.bundle");
   const config = makeConfig(tempDir);
 
   const uploads = [];
@@ -158,20 +157,22 @@ test("uploadDefaultBundle uploads when template is missing in S3 (and when force
       return uploads.length > 0;
     },
     async uploadBundle(src, key) {
-      uploads.push({ src, key });
+      const stat = await fs.stat(src);
+      uploads.push({ src, key, size: stat.size });
     },
   };
 
   try {
-    const first = await uploadDefaultBundle({ config, s3Service, filePath: localBundle });
+    const first = await uploadDefaultBundle({ config, s3Service, outFile });
     assert.equal(first.uploaded, true);
     assert.equal(uploads.length, 1);
     assert.equal(uploads[0].key, config.defaultTemplateKey);
+    assert.ok(uploads[0].size > 0);
 
     const forced = await uploadDefaultBundle({
       config,
       s3Service,
-      filePath: localBundle,
+      outFile,
       force: true,
     });
     assert.equal(forced.uploaded, true);

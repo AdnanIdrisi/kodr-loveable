@@ -1,23 +1,41 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { loadConfig } from "./config/env.js";
 import { createS3Client } from "./config/s3.js";
 import { createS3Service } from "./services/s3.service.js";
 
+const execFileP = promisify(execFile);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_LOCAL_BUNDLE = path.resolve(here, "../../.dist/repo.bundle");
+const DEFAULT_TEMPLATE_DIR = path.resolve(here, "../template");
+const SKIP_ENTRIES = new Set(["node_modules", ".next", ".git", ".DS_Store"]);
+
+const GIT_ENV = {
+  ...process.env,
+  GIT_AUTHOR_NAME: "Kodr Agent",
+  GIT_AUTHOR_EMAIL: "agent@kodr.local",
+  GIT_COMMITTER_NAME: "Kodr Agent",
+  GIT_COMMITTER_EMAIL: "agent@kodr.local",
+};
 
 function parseArgs(argv) {
   const args = {
-    file: process.env.DEFAULT_BUNDLE_PATH?.trim() || DEFAULT_LOCAL_BUNDLE,
+    templateDir: process.env.TEMPLATE_DIR?.trim() || DEFAULT_TEMPLATE_DIR,
+    file: process.env.DEFAULT_BUNDLE_PATH?.trim() || "",
+    out: "",
     force: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--file" && argv[i + 1]) {
-      args.file = path.resolve(argv[i + 1]);
-      i += 1;
+    if (argv[i] === "--template" && argv[i + 1]) {
+      args.templateDir = path.resolve(argv[++i]);
+    } else if (argv[i] === "--file" && argv[i + 1]) {
+      args.file = path.resolve(argv[++i]);
+    } else if (argv[i] === "--out" && argv[i + 1]) {
+      args.out = path.resolve(argv[++i]);
     } else if (argv[i] === "--force") {
       args.force = true;
     }
@@ -27,24 +45,42 @@ function parseArgs(argv) {
 }
 
 /**
- * Uploads the default Next.js template bundle to S3 (templates/nextjs/repo.bundle)
- * only if it does not already exist in S3 (unless force=true).
+ * Packs a template directory into a verified Git bundle with an initial commit.
  */
-export async function uploadDefaultBundle({ config, s3Service, filePath, force = false }) {
-  try {
-    const stats = await fs.stat(filePath);
-    if (!stats.isFile()) {
-      throw new Error(`Not a file: ${filePath}`);
-    }
-  } catch (error) {
-    if (error?.code === "ENOENT") {
-      throw new Error(
-        `Default bundle not found at ${filePath}. Generate it first with: node backend/scripts/create-default-bundle.js`,
-      );
-    }
-    throw error;
-  }
+export async function createBundleFromTemplate(templateDir, outFile) {
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), "kodr-tpl-repo-"));
+  const git = (...args) => execFileP("git", args, { cwd: tmpRepo, env: GIT_ENV });
 
+  try {
+    await fs.cp(templateDir, tmpRepo, {
+      recursive: true,
+      filter: (src) => !SKIP_ENTRIES.has(path.basename(src)),
+    });
+
+    await git("init", "--quiet", "-b", "main");
+    await git("add", "-A");
+    await git("commit", "--quiet", "-m", "Initial Next.js boilerplate");
+
+    await fs.mkdir(path.dirname(outFile), { recursive: true });
+    await git("bundle", "create", outFile, "--all");
+    await git("bundle", "verify", outFile);
+  } finally {
+    await fs.rm(tmpRepo, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Builds the default Next.js template bundle (unless --file is provided) and uploads it
+ * to S3 at DEFAULT_TEMPLATE_KEY only if it is not already present (unless force=true).
+ */
+export async function uploadDefaultBundle({
+  config,
+  s3Service,
+  templateDir = DEFAULT_TEMPLATE_DIR,
+  filePath = "",
+  outFile = "",
+  force = false,
+}) {
   const exists = await s3Service.bundleExists(config.defaultTemplateKey);
   if (exists && !force) {
     console.log(
@@ -53,13 +89,39 @@ export async function uploadDefaultBundle({ config, s3Service, filePath, force =
     return { uploaded: false, reason: "already_exists", key: config.defaultTemplateKey };
   }
 
-  console.log(
-    `[upload-default] uploading ${filePath} -> s3://${config.s3Bucket}/${config.defaultTemplateKey}`,
-  );
-  await s3Service.uploadBundle(filePath, config.defaultTemplateKey);
-  console.log(`[upload-default] uploaded s3://${config.s3Bucket}/${config.defaultTemplateKey}`);
+  let bundleToUpload = filePath;
+  let tempDirToClean = "";
 
-  return { uploaded: true, key: config.defaultTemplateKey };
+  try {
+    if (bundleToUpload) {
+      const stats = await fs.stat(bundleToUpload);
+      if (!stats.isFile()) {
+        throw new Error(`Not a file: ${bundleToUpload}`);
+      }
+    } else {
+      if (outFile) {
+        bundleToUpload = outFile;
+      } else {
+        tempDirToClean = await fs.mkdtemp(path.join(os.tmpdir(), "kodr-tpl-bundle-"));
+        bundleToUpload = path.join(tempDirToClean, "repo.bundle");
+      }
+
+      console.log(`[upload-default] creating git bundle from ${templateDir}`);
+      await createBundleFromTemplate(templateDir, bundleToUpload);
+    }
+
+    console.log(
+      `[upload-default] uploading ${bundleToUpload} -> s3://${config.s3Bucket}/${config.defaultTemplateKey}`,
+    );
+    await s3Service.uploadBundle(bundleToUpload, config.defaultTemplateKey);
+    console.log(`[upload-default] uploaded s3://${config.s3Bucket}/${config.defaultTemplateKey}`);
+
+    return { uploaded: true, key: config.defaultTemplateKey };
+  } finally {
+    if (tempDirToClean) {
+      await fs.rm(tempDirToClean, { recursive: true, force: true });
+    }
+  }
 }
 
 async function main() {
@@ -71,7 +133,9 @@ async function main() {
   await uploadDefaultBundle({
     config,
     s3Service,
+    templateDir: args.templateDir,
     filePath: args.file,
+    outFile: args.out,
     force: args.force,
   });
 }

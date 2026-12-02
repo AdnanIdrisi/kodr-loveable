@@ -8,22 +8,21 @@ Single-image container that:
    - Watches `/sync/repo.bundle` (no `chokidar`, no `git`, no HTTP server) and uploads whenever `mini-http-server` updates the bundle after `/checkpoint` or `/restore`.
    - Flushes any pending upload on `SIGTERM`.
 3. **One-time Default Bundle Upload (`node src/upload-default-bundle.js`):**
-   - Uploads `pods/.dist/repo.bundle` to `s3://<S3_BUCKET>/templates/nextjs/repo.bundle` **only if it is not already present in S3**.
+   - Packs `pods/sync-container/template/` into a verified Git bundle and uploads it to `s3://<S3_BUCKET>/templates/nextjs/repo.bundle` **only if it is not already present in S3**.
 
 ## Uploading the Default Template Bundle
 
 From the repository root:
 
 ```bash
-# 1. Generate pods/.dist/repo.bundle from pods/workspace
-node backend/scripts/create-default-bundle.js
-
-# 2. Upload to S3 if templates/nextjs/repo.bundle does not exist yet
+# Build the bundle from pods/sync-container/template and upload to S3 if missing
 S3_BUCKET=your-bucket AWS_REGION=ap-south-1 npm --prefix pods/sync-container run upload-default
 
 # Optional flags:
-#   --file <path>   Custom local bundle path (defaults to pods/.dist/repo.bundle)
-#   --force         Overwrite even if templates/nextjs/repo.bundle already exists in S3
+#   --out pods/.dist/repo.bundle   Also save a local copy (e.g. for pods/test-k8s.sh)
+#   --file <path>                  Upload an existing bundle instead of building from template/
+#   --template <dir>               Use a custom template folder
+#   --force                        Overwrite even if templates/nextjs/repo.bundle already exists in S3
 ```
 
 ## Kubernetes Pod Integration (for teammates)
