@@ -1,5 +1,6 @@
 import http from "node:http";
 import httpProxy from "http-proxy";
+import { stripProxyCredentials } from "../services/preview-auth.js";
 
 /**
  * Creates a pooled HTTP agent to reuse upstream TCP connections and avoid socket exhaustion.
@@ -15,9 +16,13 @@ export function createProxyAgent() {
 }
 
 /**
- * Creates a configured http-proxy instance with connection pooling and HTTP/WebSocket error handling.
+ * Creates a configured http-proxy instance with connection pooling, credential stripping, and error handling.
  */
-export function createReverseProxy({ agent = createProxyAgent() } = {}) {
+export function createReverseProxy({
+    agent = createProxyAgent(),
+    previewCookieName = "previewToken",
+    previewTokenSecret
+} = {}) {
     const proxyServer = httpProxy.createProxyServer({
         agent,
         changeOrigin: true,
@@ -26,6 +31,16 @@ export function createReverseProxy({ agent = createProxyAgent() } = {}) {
         proxyTimeout: 30000,
         timeout: 35000
     });
+
+    const sanitizeOutgoing = (proxyReq, req) => {
+        stripProxyCredentials(proxyReq, req, {
+            cookieName: previewCookieName,
+            previewTokenSecret
+        });
+    };
+
+    proxyServer.on("proxyReq", sanitizeOutgoing);
+    proxyServer.on("proxyReqWs", sanitizeOutgoing);
 
     proxyServer.on("error", (error, req, res) => {
         console.error("Proxy error:", error.message);

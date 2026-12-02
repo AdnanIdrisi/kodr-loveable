@@ -3,7 +3,13 @@ import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import { parseProjectHost } from "./utils/hostname.js";
+import { handleFsCors } from "./utils/cors.js";
 import { resolveRouteTarget } from "./services/project-resolver.js";
+import {
+    authorizeProjectRequest,
+    handlePreviewAuth,
+    PreviewAuthError
+} from "./services/preview-auth.js";
 import { createReverseProxy } from "./proxy/reverse-proxy.js";
 
 /**
@@ -11,7 +17,10 @@ import { createReverseProxy } from "./proxy/reverse-proxy.js";
  */
 export function createRouterServer({
     config,
-    proxy = createReverseProxy(),
+    proxy = createReverseProxy({
+        previewCookieName: config.previewCookieName,
+        previewTokenSecret: config.previewTokenSecret
+    }),
     resolveTarget = resolveRouteTarget
 }) {
     function getTarget(req) {
@@ -26,8 +35,23 @@ export function createRouterServer({
         };
     }
 
+    proxy.on("proxyRes", (proxyRes, req) => {
+        if (req.__isFsDomain) {
+            delete proxyRes.headers["access-control-allow-origin"];
+            delete proxyRes.headers["access-control-allow-methods"];
+            delete proxyRes.headers["access-control-allow-headers"];
+        }
+    });
+
     const server = http.createServer((req, res) => {
-        if (req.url === "/healthz") {
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(req.url || "/", "http://localhost");
+        } catch {
+            return res.writeHead(400).end("Invalid request URL");
+        }
+
+        if (parsedUrl.pathname === "/healthz") {
             return res.writeHead(200).end("OK");
         }
 
@@ -39,10 +63,35 @@ export function createRouterServer({
             return res.writeHead(400).end(error.message);
         }
 
+        if (parsedUrl.pathname === "/__auth") {
+            return handlePreviewAuth(req, res, resolved, config, parsedUrl);
+        }
+
+        if (resolved.domainType === "fs") {
+            req.__isFsDomain = true;
+            if (handleFsCors(req, res, resolved, config)) {
+                return;
+            }
+        }
+
+        let auth;
+
+        try {
+            auth = authorizeProjectRequest(req, resolved, config);
+        } catch (error) {
+            const statusCode = error instanceof PreviewAuthError ? error.statusCode : 401;
+            const message = error instanceof PreviewAuthError ? error.message : "Authentication required";
+            return res.writeHead(statusCode, {
+                "Content-Type": "text/plain",
+                "Cache-Control": "no-store"
+            }).end(message);
+        }
+
         console.log({
             host: req.headers.host,
             domainType: resolved.domainType,
             projectId: resolved.projectId,
+            userId: auth.sub,
             target: resolved.target
         });
 
@@ -62,11 +111,27 @@ export function createRouterServer({
             return socket.destroy();
         }
 
+        let auth;
+
+        try {
+            auth = authorizeProjectRequest(req, resolved, config);
+        } catch (error) {
+            const statusCode = error instanceof PreviewAuthError ? error.statusCode : 401;
+            const statusText = statusCode === 403 ? "Forbidden" : "Unauthorized";
+            socket.write(
+                `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n"
+            );
+            return socket.destroy();
+        }
+
         console.log({
             event: "ws_upgrade",
             host: req.headers.host,
             domainType: resolved.domainType,
             projectId: resolved.projectId,
+            userId: auth.sub,
             target: resolved.target
         });
 

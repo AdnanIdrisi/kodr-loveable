@@ -155,7 +155,16 @@ kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/cont
 kubectl wait --namespace ingress-nginx --for=condition=ready pod --selector=app.kubernetes.io/component=controller --timeout=120s
 ```
 
-### E. Deploy Router Server and Ingress
+### E. Create Preview Auth Secret, Deploy Router Server, and Apply Ingress
+
+Generate a random secret (at least 32 characters) and store it in Kubernetes without committing it to Git:
+
+```powershell
+$secret = node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
+kubectl create secret generic preview-auth-secret --from-literal=PREVIEW_TOKEN_SECRET="$secret"
+```
+
+Then deploy the Router Server and Ingress:
 
 ```powershell
 kubectl apply -f k8s/router-deployment.yml

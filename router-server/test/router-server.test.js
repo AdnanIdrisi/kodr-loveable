@@ -1,11 +1,28 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 
 import { createRouterServer } from "../src/server.js";
 import { resolveRouteTarget } from "../src/services/project-resolver.js";
+
+const PREVIEW_TOKEN_SECRET = randomBytes(48).toString("hex");
+const USER_ID = "507f1f77bcf86cd799439099";
+
+function signPreviewJwt({
+    sub = USER_ID,
+    projectId = PROJECT_ID,
+    exp = Math.floor(Date.now() / 1000) + 300,
+    iss = "kodr",
+    aud = "kodr-preview",
+    secret = PREVIEW_TOKEN_SECRET
+} = {}) {
+    const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify({ sub, projectId, exp, iss, aud })).toString("base64url");
+    const sig = createHmac("sha256", secret).update(`${header}.${payload}`).digest("base64url");
+    return `${header}.${payload}.${sig}`;
+}
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -80,13 +97,17 @@ function attachWebSocketEcho(httpServer, upstreamLabel) {
     });
 }
 
-function wsRoundTrip({ port, host, path = "/", message }) {
+function wsRoundTrip({ port, host, path = "/", headers = {}, message }) {
     return new Promise((resolve, reject) => {
         const key = randomBytes(16).toString("base64");
+        const headerLines = Object.entries(headers)
+            .map(([name, value]) => `${name}: ${value}`)
+            .join("\r\n");
         const socket = net.connect(port, "127.0.0.1", () => {
             socket.write(
                 `GET ${path} HTTP/1.1\r\n` +
                 `Host: ${host}\r\n` +
+                (headerLines ? `${headerLines}\r\n` : "") +
                 `Upgrade: websocket\r\n` +
                 `Connection: Upgrade\r\n` +
                 `Sec-WebSocket-Key: ${key}\r\n` +
@@ -133,11 +154,17 @@ const SECOND_PROJECT_ID = "c09f1f77bcf86cd799439013";
 const MISSING_PROJECT_ID = "b08f1f77bcf86cd799439012";
 
 const CONFIG = {
+    nodeEnv: "test",
     previewBaseDomain: "preview.example.com",
     fsBaseDomain: "fs.example.com",
     k8sNamespace: "default",
     projectServicePort: 80,
-    fsServicePort: 8357
+    fsServicePort: 8357,
+    fsAllowedOrigins: ["http://app.example.com", "http://localhost:5173"],
+    previewTokenSecret: PREVIEW_TOKEN_SECRET,
+    previewCookieName: "previewToken",
+    previewCookieSameSite: "Lax",
+    previewCookieSecure: "auto"
 };
 
 function startMockServer(handler) {
@@ -195,7 +222,13 @@ function httpRequest({ port, host, path = "/", method = "GET", headers = {}, bod
 }
 
 async function createProjectUpstreams(projectTag) {
+    const receivedAuthUrls = [];
+    const stats = { httpHits: 0, wsHits: 0 };
     const nextjs = await startMockServer((req, res) => {
+        stats.httpHits += 1;
+        if (req.url.startsWith("/__auth")) {
+            receivedAuthUrls.push(req.url);
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
             project: projectTag,
@@ -204,31 +237,44 @@ async function createProjectUpstreams(projectTag) {
             method: req.method,
             connectionHeader: req.headers.connection,
             remotePort: req.socket.remotePort,
+            cookieHeader: req.headers.cookie || null,
+            authorizationHeader: req.headers.authorization || null,
             forwardedHost: req.headers["x-forwarded-host"],
             customHeader: req.headers["x-test-header"]
         }));
     });
+    nextjs.server.on("upgrade", () => { stats.wsHits += 1; });
     attachWebSocketEcho(nextjs.server, `${projectTag}:nextjs`);
 
     const fs = await startMockServer((req, res) => {
+        stats.httpHits += 1;
+        if (req.url.startsWith("/__auth")) {
+            receivedAuthUrls.push(req.url);
+        }
         const chunks = [];
         req.on("data", (chunk) => chunks.push(chunk));
         req.on("end", () => {
-            res.writeHead(200, { "Content-Type": "application/json" });
+            res.writeHead(200, {
+                "Content-Type": "application/json",
+                "Access-Control-Allow-Origin": "*"
+            });
             res.end(JSON.stringify({
                 project: projectTag,
                 upstream: "mini-http-fs",
                 url: req.url,
                 method: req.method,
                 body: Buffer.concat(chunks).toString("utf8"),
+                cookieHeader: req.headers.cookie || null,
+                authorizationHeader: req.headers.authorization || null,
                 forwardedHost: req.headers["x-forwarded-host"],
                 customHeader: req.headers["x-test-header"]
             }));
         });
     });
+    fs.server.on("upgrade", () => { stats.wsHits += 1; });
     attachWebSocketEcho(fs.server, `${projectTag}:mini-http-fs`);
 
-    return { nextjs, fs };
+    return { nextjs, fs, receivedAuthUrls, stats };
 }
 
 describe("router-server HTTP & WebSocket integration", () => {
@@ -293,11 +339,15 @@ describe("router-server HTTP & WebSocket integration", () => {
     });
 
     it("routes preview domain requests to Next.js mock server and preserves path, query, and headers", async () => {
+        const token = signPreviewJwt({ projectId: PROJECT_ID });
         const res = await httpRequest({
             port: routerPort,
             host: `${PROJECT_ID}.preview.example.com`,
             path: "/app/page?view=preview&id=42",
-            headers: { "x-test-header": "preview-check" }
+            headers: {
+                Cookie: `previewToken=${token}`,
+                "x-test-header": "preview-check"
+            }
         });
 
         assert.equal(res.status, 200);
@@ -313,12 +363,17 @@ describe("router-server HTTP & WebSocket integration", () => {
     });
 
     it("routes fs domain requests to Mini HTTP mock server via service port 8357 and preserves path, query, method, and body", async () => {
+        const token = signPreviewJwt({ projectId: PROJECT_ID });
         const res = await httpRequest({
             port: routerPort,
             host: `${PROJECT_ID}.fs.example.com`,
             method: "POST",
             path: "/files/write?path=src/App.jsx&overwrite=true",
-            headers: { "x-test-header": "fs-check", "Content-Type": "text/plain" },
+            headers: {
+                Authorization: `Bearer ${token}`,
+                "x-test-header": "fs-check",
+                "Content-Type": "text/plain"
+            },
             body: "export default function App() {}"
         });
 
@@ -330,6 +385,7 @@ describe("router-server HTTP & WebSocket integration", () => {
         assert.equal(payload.body, "export default function App() {}");
         assert.equal(payload.forwardedHost, `${PROJECT_ID}.fs.example.com`);
         assert.equal(payload.customHeader, "fs-check");
+        assert.equal(payload.authorizationHeader, null);
         assert.equal(
             resolvedK8sTargets.at(-1),
             `http://${PROJECT_ID}-service.default.svc.cluster.local:8357`
@@ -358,21 +414,25 @@ describe("router-server HTTP & WebSocket integration", () => {
     });
 
     it("returns 502 Bad Gateway when project service is unavailable", async () => {
+        const token = signPreviewJwt({ projectId: MISSING_PROJECT_ID });
         const res = await httpRequest({
             port: routerPort,
             host: `${MISSING_PROJECT_ID}.fs.example.com`,
-            path: "/files"
+            path: "/files",
+            headers: { Authorization: `Bearer ${token}` }
         });
         assert.equal(res.status, 502);
         assert.equal(res.body, "Project is temporarily unavailable");
     });
 
     it("handles WebSocket upgrade errors without crashing when error handler receives a socket", async () => {
+        const token = signPreviewJwt({ projectId: MISSING_PROJECT_ID });
         const rawResponse = await new Promise((resolve, reject) => {
             const socket = net.connect(routerPort, "127.0.0.1", () => {
                 socket.write(
                     `GET /ws HTTP/1.1\r\n` +
                     `Host: ${MISSING_PROJECT_ID}.preview.example.com\r\n` +
+                    `Cookie: previewToken=${token}\r\n` +
                     `Upgrade: websocket\r\n` +
                     `Connection: Upgrade\r\n` +
                     `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
@@ -395,10 +455,12 @@ describe("router-server HTTP & WebSocket integration", () => {
     });
 
     it("proxies WebSocket connections on preview domain to Next.js mock server", async () => {
+        const token = signPreviewJwt({ projectId: PROJECT_ID });
         const result = await wsRoundTrip({
             port: routerPort,
             host: `${PROJECT_ID}.preview.example.com`,
             path: "/_next/webpack-hmr?page=/",
+            headers: { Cookie: `previewToken=${token}` },
             message: "ping-preview-ws"
         });
 
@@ -412,10 +474,12 @@ describe("router-server HTTP & WebSocket integration", () => {
     });
 
     it("proxies WebSocket connections on fs domain to Mini HTTP mock server", async () => {
+        const token = signPreviewJwt({ projectId: PROJECT_ID });
         const result = await wsRoundTrip({
             port: routerPort,
             host: `${PROJECT_ID}.fs.example.com`,
             path: "/watch?dir=src",
+            headers: { Cookie: `previewToken=${token}` },
             message: "ping-fs-ws"
         });
 
@@ -429,37 +493,45 @@ describe("router-server HTTP & WebSocket integration", () => {
     });
 
     it("routes multiple projects independently for preview, fs, and WebSocket requests", async () => {
+        const tokenA = signPreviewJwt({ projectId: PROJECT_ID });
+        const tokenB = signPreviewJwt({ projectId: SECOND_PROJECT_ID });
         const [aPreview, bPreview, aFs, bFs, aWs, bWs] = await Promise.all([
             httpRequest({
                 port: routerPort,
                 host: `${PROJECT_ID}.preview.example.com`,
-                path: "/p1"
+                path: "/p1",
+                headers: { Cookie: `previewToken=${tokenA}` }
             }),
             httpRequest({
                 port: routerPort,
                 host: `${SECOND_PROJECT_ID}.preview.example.com`,
-                path: "/p2"
+                path: "/p2",
+                headers: { Cookie: `previewToken=${tokenB}` }
             }),
             httpRequest({
                 port: routerPort,
                 host: `${PROJECT_ID}.fs.example.com`,
-                path: "/fs1"
+                path: "/fs1",
+                headers: { Authorization: `Bearer ${tokenA}` }
             }),
             httpRequest({
                 port: routerPort,
                 host: `${SECOND_PROJECT_ID}.fs.example.com`,
-                path: "/fs2"
+                path: "/fs2",
+                headers: { Authorization: `Bearer ${tokenB}` }
             }),
             wsRoundTrip({
                 port: routerPort,
                 host: `${PROJECT_ID}.fs.example.com`,
                 path: "/ws1",
+                headers: { Cookie: `previewToken=${tokenA}` },
                 message: "hello-a"
             }),
             wsRoundTrip({
                 port: routerPort,
                 host: `${SECOND_PROJECT_ID}.fs.example.com`,
                 path: "/ws2",
+                headers: { Cookie: `previewToken=${tokenB}` },
                 message: "hello-b"
             })
         ]);
@@ -498,15 +570,18 @@ describe("router-server HTTP & WebSocket integration", () => {
     });
 
     it("reuses pooled keep-alive upstream TCP connections across sequential requests", async () => {
+        const token = signPreviewJwt({ projectId: PROJECT_ID });
         const first = await httpRequest({
             port: routerPort,
             host: `${PROJECT_ID}.preview.example.com`,
-            path: "/asset-1.js"
+            path: "/asset-1.js",
+            headers: { Cookie: `previewToken=${token}` }
         });
         const second = await httpRequest({
             port: routerPort,
             host: `${PROJECT_ID}.preview.example.com`,
-            path: "/asset-2.js"
+            path: "/asset-2.js",
+            headers: { Cookie: `previewToken=${token}` }
         });
 
         const firstBody = JSON.parse(first.body);
@@ -514,5 +589,317 @@ describe("router-server HTTP & WebSocket integration", () => {
         assert.equal(firstBody.connectionHeader, "keep-alive");
         assert.equal(secondBody.connectionHeader, "keep-alive");
         assert.equal(firstBody.remotePort, secondBody.remotePort);
+    });
+
+    it("POST /__auth verifies valid preview token, sets host-only HttpOnly cookie, and redirects 303 without forwarding upstream", async () => {
+        const token = signPreviewJwt({ projectId: PROJECT_ID });
+        const formBody = new URLSearchParams({ token, next: "/editor?tab=files" }).toString();
+
+        const res = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            method: "POST",
+            path: "/__auth",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: formBody
+        });
+
+        assert.equal(res.status, 303);
+        assert.equal(res.headers.location, "/editor?tab=files");
+        assert.equal(res.headers["cache-control"], "no-store");
+        const setCookie = res.headers["set-cookie"]?.[0];
+        assert.ok(setCookie);
+        assert.match(setCookie, new RegExp(`^previewToken=${token.replace(/\./g, "\\.")};`));
+        assert.match(setCookie, /Path=\//);
+        assert.match(setCookie, /HttpOnly/);
+        assert.match(setCookie, /SameSite=Lax/);
+        assert.equal(/Domain=/i.test(setCookie), false);
+
+        const getAuth = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            method: "GET",
+            path: "/__auth?token=ignored"
+        });
+        assert.equal(getAuth.status, 405);
+        assert.equal(upstreamsByProject[PROJECT_ID].receivedAuthUrls.length, 0);
+    });
+
+    it("POST /__auth rejects invalid, expired, missing, mismatched, oversized, and open-redirect requests", async () => {
+        const missingToken = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            method: "POST",
+            path: "/__auth",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ next: "/" })
+        });
+        assert.equal(missingToken.status, 401);
+        assert.equal(missingToken.headers["set-cookie"], undefined);
+
+        const badSig = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            method: "POST",
+            path: "/__auth",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: signPreviewJwt({ secret: "wrong-secret-0123456789012345678901" }) })
+        });
+        assert.equal(badSig.status, 401);
+
+        const expired = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            method: "POST",
+            path: "/__auth",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: signPreviewJwt({ exp: Math.floor(Date.now() / 1000) - 10 }) })
+        });
+        assert.equal(expired.status, 401);
+
+        const wrongProject = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            method: "POST",
+            path: "/__auth",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: signPreviewJwt({ projectId: SECOND_PROJECT_ID }) })
+        });
+        assert.equal(wrongProject.status, 403);
+        assert.equal(wrongProject.headers["set-cookie"], undefined);
+
+        for (const badNext of ["https://evil.com", "//evil.com", "/\\evil.com"]) {
+            const badRedirect = await httpRequest({
+                port: routerPort,
+                host: `${PROJECT_ID}.preview.example.com`,
+                method: "POST",
+                path: "/__auth",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ token: signPreviewJwt(), next: badNext })
+            });
+            assert.equal(badRedirect.status, 400);
+            assert.equal(badRedirect.headers["set-cookie"], undefined);
+        }
+
+        const oversized = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            method: "POST",
+            path: "/__auth",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: `token=${"a".repeat(5000)}`
+        });
+        assert.equal(oversized.status, 413);
+        assert.equal(upstreamsByProject[PROJECT_ID].receivedAuthUrls.length, 0);
+    });
+
+    it("strips preview cookies and preview tokens before forwarding while preserving app cookies", async () => {
+        const previewJwt = signPreviewJwt({ projectId: PROJECT_ID });
+
+        const withPreviewToken = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/dashboard",
+            headers: {
+                Cookie: `previewToken=${previewJwt}; app_session=keep-me; theme=dark`,
+                Authorization: `Bearer ${previewJwt}`,
+                "x-preview-token": previewJwt
+            }
+        });
+        const previewBody = JSON.parse(withPreviewToken.body);
+        assert.equal(previewBody.cookieHeader, "app_session=keep-me; theme=dark");
+        assert.equal(previewBody.authorizationHeader, null);
+
+        const withAppAuth = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            path: "/api",
+            headers: {
+                Cookie: `previewToken=${previewJwt}`,
+                Authorization: "Bearer app-own-token"
+            }
+        });
+        const fsBody = JSON.parse(withAppAuth.body);
+        assert.equal(fsBody.cookieHeader, null);
+        assert.equal(fsBody.authorizationHeader, "Bearer app-own-token");
+    });
+
+    it("rejects unauthorized HTTP requests (401/403) without forwarding to project services", async () => {
+        const stats = upstreamsByProject[PROJECT_ID].stats;
+        const initialHttpHits = stats.httpHits;
+
+        const missing = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/secret"
+        });
+        assert.equal(missing.status, 401);
+
+        const invalidSig = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            path: "/files",
+            headers: { Authorization: `Bearer ${signPreviewJwt({ secret: "wrong-secret-0123456789012345678901" })}` }
+        });
+        assert.equal(invalidSig.status, 401);
+
+        const expired = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/secret",
+            headers: { Cookie: `previewToken=${signPreviewJwt({ exp: Math.floor(Date.now() / 1000) - 5 })}` }
+        });
+        assert.equal(expired.status, 401);
+
+        const mismatch = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/secret",
+            headers: { Cookie: `previewToken=${signPreviewJwt({ projectId: SECOND_PROJECT_ID })}` }
+        });
+        assert.equal(mismatch.status, 403);
+
+        assert.equal(stats.httpHits, initialHttpHits);
+    });
+
+    it("rejects unauthorized WebSocket upgrades (401/403) without forwarding to project services", async () => {
+        const stats = upstreamsByProject[PROJECT_ID].stats;
+        const initialWsHits = stats.wsHits;
+
+        const missing = await wsRoundTrip({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/ws",
+            message: "blocked"
+        });
+        assert.equal(missing.statusLine, "HTTP/1.1 401 Unauthorized");
+
+        const expired = await wsRoundTrip({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            path: "/ws",
+            headers: { Cookie: `previewToken=${signPreviewJwt({ exp: Math.floor(Date.now() / 1000) - 5 })}` },
+            message: "blocked"
+        });
+        assert.equal(expired.statusLine, "HTTP/1.1 401 Unauthorized");
+
+        const mismatch = await wsRoundTrip({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/ws",
+            headers: { Cookie: `previewToken=${signPreviewJwt({ projectId: SECOND_PROJECT_ID })}` },
+            message: "blocked"
+        });
+        assert.equal(mismatch.statusLine, "HTTP/1.1 403 Forbidden");
+
+        assert.equal(stats.wsHits, initialWsHits);
+    });
+
+    it("allows HTTP and WebSocket requests end-to-end using the HttpOnly cookie set by POST /__auth", async () => {
+        const token = signPreviewJwt({ projectId: PROJECT_ID });
+        const authRes = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            method: "POST",
+            path: "/__auth",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ token, next: "/app" }).toString()
+        });
+        assert.equal(authRes.status, 303);
+
+        const cookiePair = authRes.headers["set-cookie"][0].split(";")[0];
+
+        const httpRes = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/app",
+            headers: { Cookie: cookiePair }
+        });
+        assert.equal(httpRes.status, 200);
+        assert.equal(JSON.parse(httpRes.body).cookieHeader, null);
+
+        const wsRes = await wsRoundTrip({
+            port: routerPort,
+            host: `${PROJECT_ID}.preview.example.com`,
+            path: "/ws",
+            headers: { Cookie: cookiePair },
+            message: "authorized-ws"
+        });
+        assert.equal(wsRes.statusLine, "HTTP/1.1 101 Switching Protocols");
+        assert.equal(wsRes.payload.echo, "authorized-ws");
+    });
+
+    it("handles FS CORS OPTIONS preflight and enforces explicit allowed origins without weakening auth", async () => {
+        const stats = upstreamsByProject[PROJECT_ID].stats;
+        const initialHits = stats.httpHits;
+
+        const allowedPreflight = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            method: "OPTIONS",
+            path: "/files",
+            headers: {
+                Origin: "http://app.example.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization"
+            }
+        });
+        assert.equal(allowedPreflight.status, 204);
+        assert.equal(allowedPreflight.headers["access-control-allow-origin"], "http://app.example.com");
+        assert.match(allowedPreflight.headers["access-control-allow-headers"], /Authorization/);
+        assert.match(allowedPreflight.headers["access-control-allow-methods"], /POST/);
+        assert.match(allowedPreflight.headers.vary, /Origin/);
+
+        const disallowedPreflight = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            method: "OPTIONS",
+            path: "/files",
+            headers: { Origin: "https://evil.com" }
+        });
+        assert.equal(disallowedPreflight.status, 403);
+        assert.equal(disallowedPreflight.headers["access-control-allow-origin"], undefined);
+
+        // Preflights must not reach upstream project containers.
+        assert.equal(stats.httpHits, initialHits);
+
+        // Actual FS request without token must still fail with 401 even from an allowed origin.
+        const unauthAllowedOrigin = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            path: "/files",
+            headers: { Origin: "http://app.example.com" }
+        });
+        assert.equal(unauthAllowedOrigin.status, 401);
+        assert.equal(unauthAllowedOrigin.headers["access-control-allow-origin"], "http://app.example.com");
+        assert.equal(stats.httpHits, initialHits);
+
+        // Authorized FS request from allowed origin echoes exact origin (overriding any upstream *).
+        const token = signPreviewJwt({ projectId: PROJECT_ID });
+        const authAllowed = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            path: "/files",
+            headers: {
+                Origin: "http://localhost:5173",
+                Authorization: `Bearer ${token}`
+            }
+        });
+        assert.equal(authAllowed.status, 200);
+        assert.equal(authAllowed.headers["access-control-allow-origin"], "http://localhost:5173");
+        assert.match(authAllowed.headers.vary, /Origin/);
+
+        // Authorized FS request from disallowed origin omits Access-Control-Allow-Origin.
+        const authDisallowed = await httpRequest({
+            port: routerPort,
+            host: `${PROJECT_ID}.fs.example.com`,
+            path: "/files",
+            headers: {
+                Origin: "https://evil.com",
+                Authorization: `Bearer ${token}`
+            }
+        });
+        assert.equal(authDisallowed.status, 200);
+        assert.equal(authDisallowed.headers["access-control-allow-origin"], undefined);
     });
 });

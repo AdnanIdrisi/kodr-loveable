@@ -47,6 +47,21 @@ spec:
             - name: FS_SERVICE_PORT
               value: "8357"
 
+            - name: PREVIEW_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: preview-auth-secret
+                  key: PREVIEW_TOKEN_SECRET
+
+            - name: PREVIEW_COOKIE_NAME
+              value: "previewToken"
+
+            - name: PREVIEW_COOKIE_SAMESITE
+              value: "Lax"
+
+            - name: PREVIEW_COOKIE_SECURE
+              value: "auto"
+
           resources:
             requests:
               cpu: "100m"
