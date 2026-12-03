@@ -1,4 +1,4 @@
-// File-system routes: read, list, write and delete files in the user's project.
+// File-system routes: read, list, write, rename and delete files in the user's project.
 // The AI agent's file tools call these. Every path is checked by safePath, so nothing
 // outside the project (or inside node_modules / .next / .git) can be touched.
 import { Router } from "express";
@@ -32,7 +32,7 @@ export function safePath(relPath) {
 const toRel = (abs) => path.relative(PROJECT_DIR, abs).split(path.sep).join("/");
 
 // File routes need the project to exist (it is cloned from the bundle at startup)
-fsRoutes.use(["/files", "/tree"], (req, res, next) => {
+fsRoutes.use(["/files", "/tree", "/rename"], (req, res, next) => {
   if (state.phase !== "ready") {
     return res.status(503).json({ ok: false, error: `project not ready (${state.phase})` });
   }
@@ -136,4 +136,46 @@ fsRoutes.delete("/files", async (req, res) => {
     deleted.push(toRel(abs));
   }
   res.json({ ok: true, deleted, notFound });
+});
+
+// POST /api/fs/rename { from: "app/old.js", to: "app/new.js", overwrite?: false } → rename or move
+// Works for files and whole folders in one step (atomic on the same disk), and for any
+// file type: the content is never read, so images and other binary files stay intact.
+fsRoutes.post("/rename", async (req, res) => {
+  const { from, to, overwrite = false } = req.body ?? {};
+  if (typeof overwrite !== "boolean") {
+    return res.status(400).json({ ok: false, error: "overwrite must be true or false" });
+  }
+
+  let src, dest;
+  try {
+    src = safePath(from);
+    dest = safePath(to);
+  } catch (err) {
+    return res.status(400).json({ ok: false, error: err.message });
+  }
+  if (src === dest) return res.status(400).json({ ok: false, error: "from and to are the same path" });
+
+  const srcStat = await fs.stat(src).catch(() => null);
+  if (!srcStat) return res.status(404).json({ ok: false, error: `not found: ${from}` });
+
+  // A folder cannot be moved inside itself (app → app/sub/app)
+  if (srcStat.isDirectory() && dest.startsWith(src + path.sep)) {
+    return res.status(400).json({ ok: false, error: `cannot move a folder inside itself: ${from} → ${to}` });
+  }
+
+  const destStat = await fs.stat(dest).catch(() => null);
+  if (destStat) {
+    if (!overwrite) {
+      return res.status(409).json({ ok: false, error: `already exists: ${to} (send overwrite: true to replace it)` });
+    }
+    if (destStat.isDirectory() !== srcStat.isDirectory()) {
+      return res.status(409).json({ ok: false, error: `cannot replace a ${destStat.isDirectory() ? "folder" : "file"} with a ${srcStat.isDirectory() ? "folder" : "file"}: ${to}` });
+    }
+    await fs.rm(dest, { recursive: true, force: true });
+  }
+
+  await fs.mkdir(path.dirname(dest), { recursive: true });
+  await fs.rename(src, dest);
+  res.json({ ok: true, from: toRel(src), to: toRel(dest), type: srcStat.isDirectory() ? "folder" : "file" });
 });

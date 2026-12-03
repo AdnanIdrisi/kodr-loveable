@@ -162,7 +162,7 @@ pods/
 │   ├── routes/
 │   │   ├── git.js        POST /api/git/commit, GET /api/git/history, POST /api/git/restore
 │   │   ├── cli.js        POST /api/cli/exec (allow-listed npm commands)
-│   │   └── fs.js         GET /api/fs/files, GET /api/fs/tree, PUT /api/fs/files, DELETE /api/fs/files
+│   │   └── fs.js         GET /api/fs/files, GET /api/fs/tree, PUT /api/fs/files, POST /api/fs/rename, DELETE /api/fs/files
 │   └── scripts/
 │       └── make-token.js Creates a test token
 ├── Dockerfile            Builds the container image (Node 22 + git + tini)
@@ -189,6 +189,7 @@ Endpoints are grouped under prefixes: **`/api/git`** (versions), **`/api/fs`** (
 | Files | `GET` | `/api/fs/tree?path=app` | List files (recursive) | Yes |
 | Files | `GET` | `/api/fs/files?path=app/page.js` | Read one file | Yes |
 | Files | `PUT` | `/api/fs/files` | Write one or more files (creates folders) | Yes |
+| Files | `POST` | `/api/fs/rename` | Rename or move a file or folder | Yes |
 | Files | `DELETE` | `/api/fs/files` | Delete files or folders | Yes |
 | CLI | `POST` | `/api/cli/exec` | Run an allowed npm command (install, uninstall, ls, outdated, run lint) | Yes |
 | Versions | `POST` | `/api/git/commit` | Save all changes as a version, rebuild the bundle | Yes |
@@ -306,6 +307,22 @@ curl -X PUT localhost:8357/api/fs/files -H "Content-Type: application/json" \
 { "ok": true, "written": ["app/page.js"] }
 ```
 Folders are created as needed (`app/about/page.js` creates `app/about/`). **All-or-nothing:** if any file in the batch is invalid, nothing is written.
+
+#### `POST /api/fs/rename`
+Rename or move one file or a whole folder, in one step.
+```bash
+curl -X POST localhost:8357/api/fs/rename -H "Content-Type: application/json" \
+  -d '{"from":"app/blog","to":"app/posts"}'
+```
+```json
+{ "ok": true, "from": "app/blog", "to": "app/posts", "type": "folder" }
+```
+- Missing parent folders of `to` are created (`app/page.js` → `app/home/page.js` works).
+- If `to` already exists you get `409`, unless you send `"overwrite": true` (a file can only replace a file, a folder only a folder).
+- `404` if `from` doesn't exist; `400` for a bad path, `from` equal to `to`, or moving a folder inside itself (`app` → `app/sub/app`).
+- Both paths get the same checks as every file route: they must stay inside the project and not touch `node_modules`, `.next` or `.git`.
+
+**Why not just write the new file and delete the old one?** That also works (`GET` + `PUT` + `DELETE`), but rename is better in three ways: it is **one atomic step** (no duplicate file left behind if something fails halfway), it moves a **whole folder** in one call, and it never reads the content, so **images and other binary files** stay intact (the read route only returns text).
 
 #### `DELETE /api/fs/files`
 Delete files or whole folders.
@@ -609,7 +626,7 @@ Two commits running together would fight over git's lock file. A small queue run
 |---|---|
 | **Sync container** (Adnan, `pods/sync-container/`) | Mounts the volume **`sync`** at **`/sync`**. Init (`node src/hydrate.js`): puts this project's bundle, or the template for a new project, at **`/sync/repo.bundle`**. Main (`node src/uploader.js`): uploads `/sync/repo.bundle` to S3 whenever it changes. This server rebuilds that file after `POST /api/git/commit` and `POST /api/git/restore`. |
 | **Router** (teammate) | Pod and Service are named **`project-<mongoId>`**. `<id>.preview.…` goes to port **3000**, `<id>.fs.…` to port **8357**. Preview traffic needs WebSocket support (hot reload). |
-| **Agent tools** (another student) | The tools only call this API: file tools use **`GET /api/fs/tree`**, **`GET /api/fs/files`**, **`PUT /api/fs/files`**, **`DELETE /api/fs/files`**; the CLI tool uses **`POST /api/cli/exec`**. All endpoints live in this mini server. |
+| **Agent tools** (another student) | The tools only call this API: file tools use **`GET /api/fs/tree`**, **`GET /api/fs/files`**, **`PUT /api/fs/files`**, **`POST /api/fs/rename`**, **`DELETE /api/fs/files`**; the CLI tool uses **`POST /api/cli/exec`**. All endpoints live in this mini server. |
 | **Backend / AI agent** | Calls `PUT /api/fs/files` and `POST /api/cli/exec` while working, then `POST /api/git/commit` once per finished request. Uses `/api/git/history` and `/api/git/restore` for version history. |
 
 ### S3 and the sync container
@@ -688,4 +705,5 @@ In the order it was built on the `feat/app-container` branch:
 | 15 | **Token auth (JWT, per project) + CORS** on port 8357 | The `fs.` domain makes 8357 public; only the owner's backend may use it |
 | 16 | **`test-k8s.sh`**: one-command Kubernetes test, including loading the image into Docker Desktop's "kind" nodes | Repeatable end-to-end test of the real pod. All checks pass |
 | 17 | **This README**, including Windows instructions | So anyone can understand, run and check the work |
-| 17 | **Boilerplate and template bundle script handed over to the sync side** (Adnan) | The sync container owns the template end to end; this folder only consumes `/sync/repo.bundle` |
+| 18 | **Boilerplate and template bundle script handed over to the sync side** (Adnan) | The sync container owns the template end to end; this folder only consumes `/sync/repo.bundle` |
+| 19 | **`POST /api/fs/rename`** (files and folders, optional overwrite) | Atomic rename or move; safe for binary files, unlike write + delete |
