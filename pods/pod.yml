@@ -1,0 +1,122 @@
+# One preview pod + its Service, for local testing in Docker Desktop's Kubernetes.
+# Real pods are named project-<mongoId>; this test uses project-test.
+#
+# Easiest: run  ./pods/test-k8s.sh  (does all of the below and tests the pod).
+#
+# By hand:
+#   (put the template bundle from the sync side at pods/.dist/repo.bundle)
+#   kubectl create configmap default-bundle --from-file=repo.bundle=pods/.dist/repo.bundle
+#   kubectl create secret generic preview-token --from-literal=secret=$(openssl rand -hex 32)
+#   docker build -t kodr-preview:dev ./pods
+#   kubectl apply -f pods/pod.yml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: project-test
+  labels:
+    app: kodr-preview
+    project: test
+spec:
+  securityContext:
+    runAsUser: 1000          # same user in every container,
+    runAsGroup: 1000         # so they can read/write each other's files
+    fsGroup: 1000            # volumes are group-owned by 1000
+  terminationGracePeriodSeconds: 30
+
+  volumes:
+    - name: sync             # SHARED: holds repo.bundle. Mounted in the app container
+      emptyDir: {}           # and in the sync containers (init + main).
+    - name: workspace        # app container only: the cloned Next.js project
+      emptyDir: {}           # (survives container restarts; no npm ci again)
+    - name: default-bundle   # TEST ONLY: the template bundle from a ConfigMap
+      configMap:
+        name: default-bundle
+
+  initContainers:
+    # TEST ONLY — stands in for the sync container's init script.
+    # Copies the template bundle into the sync volume if there isn't one yet.
+    # In the real pod this is the sync teammate's init container, which downloads
+    # this project's bundle (or the default one) from S3 into the sync volume.
+    - name: seed-bundle
+      image: busybox:1.36
+      command: ["sh", "-c", "[ -f /sync/repo.bundle ] || cp /seed/repo.bundle /sync/repo.bundle"]
+      volumeMounts:
+        - name: sync
+          mountPath: /sync
+        - name: default-bundle
+          mountPath: /seed
+
+    # REAL POD: Adnan's sync init container (pods/sync-container) replaces seed-bundle:
+    # - name: hydrate
+    #   image: sync-container:latest
+    #   command: ["node", "src/hydrate.js"]
+    #   volumeMounts: [{ name: sync, mountPath: /sync }]
+    #   env: PROJECT_ID, S3_BUCKET, AWS_REGION (+ AWS credentials)
+
+  containers:
+    - name: app
+      image: kodr-preview:dev
+      imagePullPolicy: Never           # use the locally built image
+      ports:
+        - name: preview
+          containerPort: 3000          # next dev
+        - name: control
+          containerPort: 8357          # mini HTTP server
+      env:
+        - name: WORKSPACE
+          value: /workspace
+        - name: SYNC_DIR
+          value: /sync
+        - name: PROJECT_ID               # real pods: the project's MongoDB id
+          value: test
+        - name: PREVIEW_TOKEN_SECRET     # same secret the backend signs tokens with
+          valueFrom:
+            secretKeyRef:
+              name: preview-token
+              key: secret
+        - name: ALLOWED_ORIGINS          # browser origins of the main app (CORS)
+          value: "http://localhost:5173"
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: sync
+          mountPath: /sync
+      livenessProbe:                   # mini server alive? (answers during npm ci too)
+        httpGet:
+          path: /health
+          port: 8357
+        initialDelaySeconds: 5
+        periodSeconds: 10
+      readinessProbe:                  # send traffic only once next dev is listening
+        tcpSocket:
+          port: 3000
+        periodSeconds: 5
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          memory: 2Gi
+
+    # REAL POD: Adnan's sync container (watches /sync/repo.bundle, uploads to S3):
+    # - name: sync-container
+    #   image: sync-container:latest
+    #   command: ["node", "src/uploader.js"]
+    #   volumeMounts: [{ name: sync, mountPath: /sync }]
+    #   env: PROJECT_ID, S3_BUCKET, AWS_REGION (+ AWS credentials)
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: project-test     # real: project-<mongoId> (must start with a letter)
+spec:
+  selector:
+    app: kodr-preview
+    project: test
+  ports:
+    - name: preview      # router sends <id>.preview.example.com here
+      port: 3000
+      targetPort: 3000
+    - name: control      # router sends <id>.fs.example.com here
+      port: 8357
+      targetPort: 8357
