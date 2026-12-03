@@ -1,6 +1,6 @@
 import { tool } from "@langchain/core/tools";
 import axios from "axios";
-import { directory, file, fileWithContent, writeBatch, deleteBatch, validateServerUrl } from "../../../validators/fs.validator.js";
+import { directory, file, writeBatch, deleteBatch, validateServerUrl } from "../../../validators/fs.validator.js";
 
 // Supply the authorized project's mini-server URL from the backend.
 export function createFsTools({ serverUrl, token }) {
@@ -43,7 +43,7 @@ export function createFsTools({ serverUrl, token }) {
   }
 
   const listFiles = tool(
-    (input, config) => request("GET", "/tree", input, config),
+    (input, config) => request("GET", "/api/fs/tree", input, config),
     {
       name: "list_files",
       description: "List files recursively. Omit path for the project root. Check truncated for incomplete results.",
@@ -52,40 +52,18 @@ export function createFsTools({ serverUrl, token }) {
   );
 
   const readFile = tool(
-    (input, config) => request("GET", "/files", input, config),
+    (input, config) => request("GET", "/api/fs/files", input, config),
     { name: "read_file", description: "Read one text file.", schema: file }
   );
 
-  const createFile = tool(
-    (input, config) => request("PUT", "/files", { data: { files: [input] } }, config),
-    {
-      name: "create_file",
-      description: "Write a new text file. The server overwrites an existing path.",
-      schema: fileWithContent,
-    }
-  );
-
-  const updateFile = tool(
-    (input, config) => request("PUT", "/files", { data: { files: [input] } }, config),
-    {
-      name: "update_file",
-      description: "Write the full contents of a text file. Missing files are created.",
-      schema: fileWithContent,
-    }
-  );
-
-  const deleteFile = tool(
-    ({ path }, config) => request("DELETE", "/files", { data: { paths: [path] } }, config),
-    { name: "delete_file", description: "Delete one file or directory. Directories are removed recursively.", schema: file }
-  );
-
   const writeFiles = tool(
-    (data, config) => request("PUT", "/files", { data }, config),
-    { name: "write_files", description: "Create or replace multiple text files in one batch.", schema: writeBatch }
+    (data, config) => request("PUT", "/api/fs/files", { data }, config),
+    { name: "write_files", description: "Write one or more complete text files. Create missing files and replace existing contents.", schema: writeBatch }
   );
   const deleteFiles = tool(
-    (data, config) => request("DELETE", "/files", { data }, config),
-    { name: "delete_files", description: "Delete multiple files or directories. Check deleted and notFound.", schema: deleteBatch }
+    (data, config) => request("DELETE", "/api/fs/files", { data }, config),
+    { name: "delete_files", description: "Delete one or more paths. Directory deletion is recursive. Check deleted and notFound.", schema: deleteBatch }
   );
-  return [listFiles, readFile, createFile, updateFile, deleteFile, writeFiles, deleteFiles];
+  
+  return [listFiles, readFile, writeFiles, deleteFiles];
 }

@@ -23,15 +23,14 @@ function mockServer(t, status, data) {
 const files = [{ path, content: "" }, { path: "app/page.js", content: "updated" }];
 const paths = [path, "app/old"];
 const cases = [
-  ["list_files", "get", "/tree", {}, undefined, { files: [path], truncated: true }],
-  ["list_files", "get", "/tree", { path: "." }, undefined, { files: [], truncated: false }],
-  ["list_files", "get", "/tree", { path: "app" }, undefined, { files: ["app/page.js"], truncated: false }],
-  ["read_file", "get", "/files", { path }, undefined, { path, size: 5, content: "hello" }],
-  ["create_file", "put", "/files", files[0], { files: [files[0]] }, { written: [path] }],
-  ["update_file", "put", "/files", files[1], { files: [files[1]] }, { written: ["app/page.js"] }],
-  ["delete_file", "delete", "/files", { path }, { paths: [path] }, { deleted: [path], notFound: [] }],
-  ["write_files", "put", "/files", { files }, { files }, { written: [path, "app/page.js"] }],
-  ["delete_files", "delete", "/files", { paths }, { paths }, { deleted: [path], notFound: ["app/old"] }],
+  ["list_files", "get", "/api/fs/tree", {}, undefined, { files: [path], truncated: true }],
+  ["list_files", "get", "/api/fs/tree", { path: "." }, undefined, { files: [], truncated: false }],
+  ["list_files", "get", "/api/fs/tree", { path: "app" }, undefined, { files: ["app/page.js"], truncated: false }],
+  ["read_file", "get", "/api/fs/files", { path }, undefined, { path, size: 5, content: "hello" }],
+  ["write_files", "put", "/api/fs/files", { files: [files[0]] }, { files: [files[0]] }, { written: [path] }],
+  ["delete_files", "delete", "/api/fs/files", { paths: [path] }, { paths: [path] }, { deleted: [path], notFound: [] }],
+  ["write_files", "put", "/api/fs/files", { files }, { files }, { written: [path, "app/page.js"] }],
+  ["delete_files", "delete", "/api/fs/files", { paths }, { paths }, { deleted: [path], notFound: ["app/old"] }],
 ];
 
 for (const [name, method, route, input, body, output] of cases) {
@@ -59,8 +58,8 @@ test("invalid paths and missing content are rejected before sending a request", 
   for (const invalidPath of ["../private", "/etc", ".", "src//file", ".git/config", ".next/cache", "node_modules/pkg"]) {
     await assert.rejects(tools.read_file.invoke({ path: invalidPath }));
   }
-  await assert.rejects(tools.create_file.invoke({ path }));
-  await assert.rejects(tools.update_file.invoke({ path, content: 42 }));
+  await assert.rejects(tools.write_files.invoke({ files: [{ path }] }));
+  await assert.rejects(tools.write_files.invoke({ files: [{ path, content: 42 }] }));
   await assert.rejects(tools.write_files.invoke({ files: [...files, { path: "../bad", content: "" }] }));
   await assert.rejects(tools.delete_files.invoke({ paths: [...paths, ".git"] }));
   assert.equal(adapter.mock.callCount(), 0);
@@ -87,7 +86,7 @@ test("the agent executes a tool and passes its result back to the model", async 
   const adapter = mockServer(t, 200, JSON.stringify({ ok: true, path, size: 22, content: "Hello from the project" }));
   const model = {
     bindTools(availableTools) {
-      assert.deepEqual(availableTools.map(tool => tool.name).sort(), Object.keys(tools).sort());
+      assert.deepEqual(availableTools.map(tool => tool.name).sort(), ["delete_files", "list_files", "read_file", "write_files"]);
       return { invoke(messages) {
         const last = messages.at(-1);
         if (last.getType() === "human") {
