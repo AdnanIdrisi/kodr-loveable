@@ -33,7 +33,7 @@ function resolveExecUrl(projectId, options = {}) {
     throw new Error('Mini HTTP Server base URL must be a non-empty string');
   }
 
-  return `${baseUrl.trim().replace(/\/+$/, '')}/exec`;
+  return `${baseUrl.trim().replace(/\/+$/, '')}/api/cli/exec`;
 }
 
 function createErrorResult(input, error, extra = {}) {
@@ -128,7 +128,7 @@ export async function executeProjectCommand(execUrl, input, options = {}) {
 
     return createErrorResult(
       body,
-      `Malformed /exec response at "${issue.path.join('.') || 'root'}": ${issue.message}`,
+      `Malformed /api/cli/exec response at "${issue.path.join('.') || 'root'}": ${issue.message}`,
       { stderr: rawText },
     );
   }
