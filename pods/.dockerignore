@@ -1,0 +1,8 @@
+# Only server/ goes into the image.
+.dist
+**/node_modules
+**/.next
+**/.DS_Store
+pod.yml
+README.md
+test-k8s.sh
