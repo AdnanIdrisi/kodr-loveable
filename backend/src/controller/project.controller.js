@@ -1,9 +1,9 @@
 import { createProject, findProjectById, findProjectsByOwner } from '../DAO/project.dao.js';
-import { env } from '../config/env.js';
 import { AppError } from '../utils/AppError.js';
 import { sendSuccess } from '../utils/apiResponse.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { issuePreviewToken } from '../utils/jwt.js';
+import { setupPod, deletePod } from '../services/kubernetes/pod.service.js';
 
 function toPublicProject(project) {
   return {
@@ -47,22 +47,16 @@ export const createPreviewSession = asyncHandler(async (req, res) => {
     throw new AppError(403, 'Access denied');
   }
 
+  await setupPod(project.id);
+
   const { token, expiresIn } = issuePreviewToken({
     userId: req.user.id,
     projectId: project.id,
   });
 
+  // The token goes to the frontend, which hands it to Router's /__auth.
+  // Router sets a host-only cookie on <projectId>.preview.*; this API host can't set one there.
   res.set('Cache-Control', 'no-store');
-  if (env.previewCookieDomain) {
-    res.cookie('previewToken', token, {
-      httpOnly: true,
-      secure: env.nodeEnv === 'production',
-      sameSite: 'lax',
-      domain: project.id + env.previewCookieDomain,
-      path: '/',
-      maxAge: expiresIn * 1000,
-    });
-  }
 
   sendSuccess(res, 200, 'Preview session created', {
     previewToken: token,
