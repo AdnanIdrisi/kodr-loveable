@@ -40,7 +40,9 @@ export const list = asyncHandler(async (req, res) => {
  */
 export const createPreviewSession = asyncHandler(async (req, res) => {
   const project = await findProjectById(req.params.projectId);
+
   if (!project) throw new AppError(404, 'Project not found');
+
   if (String(project.owner) !== String(req.user.id)) {
     throw new AppError(403, 'Access denied');
   }
